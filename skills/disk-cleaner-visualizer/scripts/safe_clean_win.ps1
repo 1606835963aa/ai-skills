@@ -297,6 +297,7 @@ function Test-ProtectedGuardrail([string]$rawPath, [string]$scanRisk = "") {
 $ItemsById = @{}
 $ItemsByPath = @{}
 $DupGroupsById = @{}
+$ActionGroupsById = @{}
 $SafePrimaryItems = New-Object 'System.Collections.Generic.List[object]'
 $OverlayKinds = @("large_file", "stale", "duplicate")
 
@@ -347,6 +348,15 @@ if (-not [string]::IsNullOrWhiteSpace($ScanJson)) {
                 }
             }
         }
+        if ($scanData.PSObject.Properties["action_groups"] -and $null -ne $scanData.action_groups) {
+            foreach ($ag in @($scanData.action_groups)) {
+                if ($null -eq $ag) { continue }
+                $aid = if ($ag.PSObject.Properties["id"]) { [string]$ag.id } else { "" }
+                if (-not [string]::IsNullOrEmpty($aid)) {
+                    $ActionGroupsById[$aid] = $ag
+                }
+            }
+        }
     } catch {
         Write-Error ("读取 ScanJson 失败：{0}" -f $_.Exception.Message)
         exit 1
@@ -392,6 +402,46 @@ if (-not [string]::IsNullOrWhiteSpace($Ids)) {
     foreach ($rawId in ($Ids -split '[,;\s]+')) {
         $tid = $rawId.Trim().Trim('"').Trim("'")
         if ([string]::IsNullOrEmpty($tid)) { continue }
+        # 优先展开预聚合清理包 (action_groups: group_old_installers / group_old_archives / group_all_dups / group_all_orphans 等)
+        if ($ActionGroupsById.ContainsKey($tid)) {
+            $agObj = $ActionGroupsById[$tid]
+            $agTitle = if ($agObj.PSObject.Properties["title"] -and -not [string]::IsNullOrWhiteSpace($agObj.title)) { [string]$agObj.title } else { $tid }
+            $agRisk = if ($agObj.PSObject.Properties["risk"] -and -not [string]::IsNullOrWhiteSpace($agObj.risk)) { ([string]$agObj.risk).ToLower() } else { "caution" }
+            $agPaths = New-Object 'System.Collections.Generic.List[string]'
+            if ($agObj.PSObject.Properties["paths"] -and $null -ne $agObj.paths) {
+                foreach ($gp in @($agObj.paths)) {
+                    if (-not [string]::IsNullOrWhiteSpace($gp)) { $agPaths.Add([string]$gp) }
+                }
+            }
+            if ($agPaths.Count -eq 0) {
+                $SkippedList.Add([ordered]@{
+                    id     = $tid
+                    name   = $agTitle
+                    path   = ""
+                    status = "empty_group"
+                    reason = "预聚合分组 $tid 内没有可清理路径，已跳过。"
+                })
+                continue
+            }
+            foreach ($gp in $agPaths) {
+                $gnp = Get-NormPath $gp
+                $itemRisk = $agRisk
+                $itemKind = ""
+                if ($ItemsByPath.ContainsKey($gnp)) {
+                    $m = $ItemsByPath[$gnp]
+                    if ($m.PSObject.Properties["risk"] -and ([string]$m.risk).ToLower() -eq "protected") {
+                        $itemRisk = "protected"
+                    }
+                    if ($m.PSObject.Properties["kind"]) { $itemKind = ([string]$m.kind).ToLower() }
+                }
+                $leafTitle = ""
+                try { $leafTitle = [System.IO.Path]::GetFileName($gp) } catch {}
+                $candLabel = if (-not [string]::IsNullOrWhiteSpace($leafTitle)) { "$agTitle · $leafTitle" } else { "$agTitle · $gp" }
+                Add-Candidate $tid $candLabel $gp $itemRisk $itemKind
+            }
+            continue
+        }
+
         $isDupId = $DupGroupsById.ContainsKey($tid)
         if (-not $isDupId -and $ItemsById.ContainsKey($tid)) {
             $chkRow = $ItemsById[$tid]

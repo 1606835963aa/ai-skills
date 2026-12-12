@@ -1,13 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    Windows 原生零依赖（无需安装 Python）全盘多档位只读硬盘扫描与可视化仪表盘生成脚本（v2）。
-    支持全盘符探测与选择、三档扫描（轻量快清 / 深度扫雷 / 终极全盘优化）、卸载残留识别、
-    SHA-256 精确查重、吃灰大文件排查、优化诊断方案与 AI 点评合并。
+    Windows 原生零依赖（无需安装 Python）全盘多档位只读硬盘扫描与可视化仪表盘生成脚本（v3）。
+    内置 C# Win32 并行极速扫描引擎（支持长路径与云端占位符跳过，受限环境自动降级纯 PowerShell）、
+    全盘符探测与选择、三档扫描（轻量快清 / 深度扫雷 / 终极全盘优化）、卸载残留识别、
+    隐形空间黑洞探测（Windows.old / WSL2 vhdx / 卷影副本）、微信/QQ 内部拆分、
+    SHA-256 精确查重、预聚合清理包 (action_groups) 与超精简 ai_brief.json 输出。
     100% 只读操作，绝不修改或删除任何文件。兼容 Windows PowerShell 5.1+ 与 PowerShell 7+。
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\scan_disk_win.ps1 -ListDrives
-    powershell -ExecutionPolicy Bypass -File scripts\scan_disk_win.ps1 -Tier 2 -Drives "ALL" -JsonOut .\disk_scan_summary.json -HtmlOut .\电脑硬盘体检报告.html
-    powershell -ExecutionPolicy Bypass -File scripts\scan_disk_win.ps1 -Tier 3 -Drives "C:\,D:\" -JsonOut .\disk_scan_summary.json -HtmlOut .\电脑硬盘体检报告.html
+    powershell -ExecutionPolicy Bypass -File scripts\scan_disk_win.ps1 -Tier 2 -Drives "ALL" -JsonOut .\disk_scan_summary.json -BriefOut .\ai_brief.json -HtmlOut .\电脑硬盘体检报告.html
+    powershell -ExecutionPolicy Bypass -File scripts\scan_disk_win.ps1 -Tier 3 -Drives "C:\,D:\" -JsonOut .\disk_scan_summary.json -BriefOut .\ai_brief.json -HtmlOut .\电脑硬盘体检报告.html
 #>
 param(
     [switch]$ListDrives,
@@ -15,6 +17,7 @@ param(
     [int]$Tier = 2,
     [string]$Drives = "ALL",
     [string]$JsonOut = "disk_scan_summary.json",
+    [string]$BriefOut = "",
     [string]$HtmlOut = "",
     [string]$InsightsPath = "",
     [string]$TemplatePath = "",
@@ -381,15 +384,476 @@ function Get-LargeFileMeta([string]$ext) {
     }
 }
 
-function Record-FileSignals([System.IO.FileInfo]$fi, [int64]$sz) {
-    $full = $fi.FullName
+# ==============================================================================
+# 内置 C# Win32 并行极速扫描引擎（.NET 4.x / C# 5.0 兼容，Add-Type 失败时无缝降级纯 PS）
+# ==============================================================================
+$script:UseFastEngine = $false
+if (-not ([System.Management.Automation.PSTypeName]'DiskCleanerV3.FastWinScanner').Type) {
+    $FastEngineCs = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace DiskCleanerV3 {
+    public class FileHit {
+        public string Name;
+        public string Path;
+        public long Size;
+        public DateTime LastWriteTime;
+    }
+
+    public class SubEntry {
+        public string Name;
+        public string Path;
+        public long Size;
+        public bool IsDir;
+    }
+
+    public class ScanResult {
+        public long TotalBytes;
+        public long TotalFiles;
+        public int SkippedCount;
+        public bool TimedOut;
+        public List<FileHit> LargeFiles;
+        public List<FileHit> DupCandidates;
+        public List<SubEntry> SubItems;
+
+        public ScanResult() {
+            LargeFiles = new List<FileHit>();
+            DupCandidates = new List<FileHit>();
+            SubItems = new List<SubEntry>();
+        }
+    }
+
+    public class WeChatBucketResult {
+        public long VideoBytes;
+        public long ImageBytes;
+        public long FileBytes;
+        public long CacheBytes;
+        public long OtherBytes;
+    }
+
+    public static class FastWinScanner {
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+        // Offline(0x1000) | RecallOnOpen(0x40000) | RecallOnDataAccess(0x400000)
+        private const uint CLOUD_STUB_MASK = 0x00441000;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct FILETIME {
+            public uint dwLowDateTime;
+            public uint dwHighDateTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WIN32_FIND_DATAW {
+            public uint dwFileAttributes;
+            public FILETIME ftCreationTime;
+            public FILETIME ftLastAccessTime;
+            public FILETIME ftLastWriteTime;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATAW lpFindFileData);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr hFindFile);
+
+        private static string ToLongPath(string p) {
+            if (string.IsNullOrEmpty(p)) return p;
+            if (p.StartsWith(@"\\?\")) return p;
+            if (p.Length >= 240) {
+                if (p.StartsWith(@"\\")) {
+                    return @"\\?\UNC\" + p.Substring(2);
+                }
+                return @"\\?\" + p;
+            }
+            return p;
+        }
+
+        private static string NormTrim(string p) {
+            if (string.IsNullOrEmpty(p)) return "";
+            return p.TrimEnd('\\');
+        }
+
+        private static DateTime FileTimeToDateTime(FILETIME ft) {
+            long ticks = (((long)ft.dwHighDateTime) << 32) | (long)ft.dwLowDateTime;
+            if (ticks <= 0) return DateTime.Now;
+            try {
+                return DateTime.FromFileTime(ticks);
+            } catch {
+                return DateTime.Now;
+            }
+        }
+
+        private static bool IsProtectedSubtree(string fullPath, string[] protectedPrefixes) {
+            if (protectedPrefixes == null || protectedPrefixes.Length == 0) return false;
+            if (fullPath.IndexOf("$Recycle.Bin", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (fullPath.IndexOf("System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            for (int i = 0; i < protectedPrefixes.Length; i++) {
+                string pref = protectedPrefixes[i];
+                if (string.IsNullOrEmpty(pref)) continue;
+                if (fullPath.Equals(pref, StringComparison.OrdinalIgnoreCase) ||
+                    fullPath.StartsWith(pref + "\\", StringComparison.OrdinalIgnoreCase)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void WalkIterative(
+            string startDir,
+            int initialDepth,
+            int maxDepth,
+            bool skipSignals,
+            HashSet<string> claimedPaths,
+            string[] protectedPrefixes,
+            long minLargeBytes,
+            long minDupBytes,
+            bool collectDups,
+            Stopwatch sw,
+            long timeoutMs,
+            ref long outBytes,
+            ref long outFiles,
+            ref int outSkipped,
+            ref bool outTimedOut,
+            List<FileHit> localLarge,
+            List<FileHit> localDups
+        ) {
+            Stack<string> dirStack = new Stack<string>();
+            Stack<int> depthStack = new Stack<int>();
+            Stack<bool> skipSigStack = new Stack<bool>();
+            dirStack.Push(startDir);
+            depthStack.Push(initialDepth);
+            skipSigStack.Push(skipSignals);
+            int checks = 0;
+
+            while (dirStack.Count > 0) {
+                checks++;
+                if ((checks & 63) == 0 && timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) {
+                    outTimedOut = true;
+                    break;
+                }
+
+                string curr = dirStack.Pop();
+                int depth = depthStack.Pop();
+                bool currSkipSig = skipSigStack.Pop();
+
+                string pattern = ToLongPath(curr).TrimEnd('\\') + "\\*";
+                WIN32_FIND_DATAW fd;
+                IntPtr h = FindFirstFileW(pattern, out fd);
+                if (h == INVALID_HANDLE_VALUE) {
+                    outSkipped++;
+                    continue;
+                }
+
+                try {
+                    do {
+                        string name = fd.cFileName;
+                        if (name == "." || name == "..") continue;
+                        uint attrs = fd.dwFileAttributes;
+                        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+
+                        string full = curr.TrimEnd('\\') + "\\" + name;
+
+                        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                            if (maxDepth < 0 || depth < maxDepth) {
+                                if (claimedPaths != null && claimedPaths.Contains(NormTrim(full))) continue;
+                                bool childSkipSig = currSkipSig;
+                                if (!childSkipSig && name.Equals(".git", StringComparison.OrdinalIgnoreCase)) {
+                                    childSkipSig = true;
+                                }
+                                dirStack.Push(full);
+                                depthStack.Push(depth + 1);
+                                skipSigStack.Push(childSkipSig);
+                            }
+                        } else {
+                            // 云端占位符（OneDrive Files On-Demand）：按 0 字节计且绝不入查重
+                            if ((attrs & CLOUD_STUB_MASK) != 0) continue;
+                            long sz = (((long)fd.nFileSizeHigh) << 32) | (long)fd.nFileSizeLow;
+                            if (sz < 0) sz = 0;
+                            outBytes += sz;
+                            outFiles++;
+
+                            if (!currSkipSig) {
+                                bool hitLarge = (sz >= minLargeBytes);
+                                bool hitDup = (collectDups && sz >= minDupBytes && !IsProtectedSubtree(full, protectedPrefixes));
+                                if (hitLarge || hitDup) {
+                                    FileHit fh = new FileHit();
+                                    fh.Name = name;
+                                    fh.Path = full;
+                                    fh.Size = sz;
+                                    fh.LastWriteTime = FileTimeToDateTime(fd.ftLastWriteTime);
+                                    if (hitLarge && localLarge.Count < 4000) localLarge.Add(fh);
+                                    if (hitDup && localDups.Count < 8000) localDups.Add(fh);
+                                }
+                            }
+                        }
+                    } while (FindNextFileW(h, out fd));
+                } catch {
+                    outSkipped++;
+                } finally {
+                    FindClose(h);
+                }
+            }
+        }
+
+        public static ScanResult ScanDirectory(
+            string rootPath,
+            HashSet<string> claimedPaths,
+            string[] protectedPrefixes,
+            long minLargeBytes,
+            long minDupBytes,
+            bool collectDups,
+            int maxDepth,
+            int maxSubs,
+            int timeoutMs
+        ) {
+            ScanResult result = new ScanResult();
+            if (string.IsNullOrEmpty(rootPath)) return result;
+
+            Stopwatch sw = Stopwatch.StartNew();
+            string cleanRoot = rootPath.TrimEnd('\\');
+            if (cleanRoot.Length == 2 && cleanRoot[1] == ':') cleanRoot = cleanRoot + "\\";
+            string pattern = ToLongPath(cleanRoot).TrimEnd('\\') + "\\*";
+
+            WIN32_FIND_DATAW fd;
+            IntPtr h = FindFirstFileW(pattern, out fd);
+            if (h == INVALID_HANDLE_VALUE) {
+                result.SkippedCount++;
+                return result;
+            }
+
+            List<string> topDirs = new List<string>();
+            List<string> topDirNames = new List<string>();
+            long directBytes = 0;
+            long directFiles = 0;
+            bool rootProtected = IsProtectedSubtree(cleanRoot, protectedPrefixes);
+
+            try {
+                do {
+                    string name = fd.cFileName;
+                    if (name == "." || name == "..") continue;
+                    uint attrs = fd.dwFileAttributes;
+                    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+
+                    string full = cleanRoot.TrimEnd('\\') + "\\" + name;
+
+                    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                        if (claimedPaths != null && claimedPaths.Contains(NormTrim(full))) continue;
+                        topDirs.Add(full);
+                        topDirNames.Add(name);
+                    } else {
+                        if ((attrs & CLOUD_STUB_MASK) != 0) continue;
+                        long sz = (((long)fd.nFileSizeHigh) << 32) | (long)fd.nFileSizeLow;
+                        if (sz < 0) sz = 0;
+                        directBytes += sz;
+                        directFiles++;
+
+                        if (sz >= 20L * 1024L * 1024L) {
+                            SubEntry se = new SubEntry();
+                            se.Name = name;
+                            se.Path = full;
+                            se.Size = sz;
+                            se.IsDir = false;
+                            result.SubItems.Add(se);
+                        }
+                        bool hitLarge = (sz >= minLargeBytes);
+                        bool hitDup = (collectDups && sz >= minDupBytes && !rootProtected);
+                        if (hitLarge || hitDup) {
+                            FileHit fh = new FileHit();
+                            fh.Name = name;
+                            fh.Path = full;
+                            fh.Size = sz;
+                            fh.LastWriteTime = FileTimeToDateTime(fd.ftLastWriteTime);
+                            if (hitLarge) result.LargeFiles.Add(fh);
+                            if (hitDup) result.DupCandidates.Add(fh);
+                        }
+                    }
+                } while (FindNextFileW(h, out fd));
+            } catch {
+                result.SkippedCount++;
+            } finally {
+                FindClose(h);
+            }
+
+            long aggBytes = directBytes;
+            long aggFiles = directFiles;
+            int aggSkipped = result.SkippedCount;
+            int aggTimedOut = 0;
+            object syncLock = new object();
+            int childDepth = maxDepth;
+            if (maxDepth > 0) { childDepth = maxDepth - 1; }
+
+            if (topDirs.Count == 1) {
+                long b = 0; long f = 0; int sk = 0; bool to = false;
+                List<FileHit> ll = new List<FileHit>();
+                List<FileHit> ld = new List<FileHit>();
+                bool skipSig = topDirNames[0].Equals(".git", StringComparison.OrdinalIgnoreCase);
+                WalkIterative(topDirs[0], 0, childDepth, skipSig, claimedPaths, protectedPrefixes, minLargeBytes, minDupBytes, collectDups, sw, timeoutMs, ref b, ref f, ref sk, ref to, ll, ld);
+                aggBytes += b;
+                aggFiles += f;
+                aggSkipped += sk;
+                if (to) aggTimedOut = 1;
+                result.LargeFiles.AddRange(ll);
+                result.DupCandidates.AddRange(ld);
+                if (b > 0) {
+                    SubEntry se = new SubEntry();
+                    se.Name = topDirNames[0];
+                    se.Path = topDirs[0];
+                    se.Size = b;
+                    se.IsDir = true;
+                    result.SubItems.Add(se);
+                }
+            } else if (topDirs.Count > 1) {
+                ParallelOptions po = new ParallelOptions();
+                int cores = Environment.ProcessorCount;
+                if (cores < 2) cores = 2;
+                if (cores > 8) cores = 8;
+                po.MaxDegreeOfParallelism = cores;
+
+                Parallel.For(0, topDirs.Count, po, delegate(int idx) {
+                    if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) {
+                        Interlocked.Exchange(ref aggTimedOut, 1);
+                        return;
+                    }
+                    long b = 0; long f = 0; int sk = 0; bool to = false;
+                    List<FileHit> ll = new List<FileHit>();
+                    List<FileHit> ld = new List<FileHit>();
+                    bool skipSig = topDirNames[idx].Equals(".git", StringComparison.OrdinalIgnoreCase);
+                    WalkIterative(topDirs[idx], 0, childDepth, skipSig, claimedPaths, protectedPrefixes, minLargeBytes, minDupBytes, collectDups, sw, timeoutMs, ref b, ref f, ref sk, ref to, ll, ld);
+
+                    Interlocked.Add(ref aggBytes, b);
+                    Interlocked.Add(ref aggFiles, f);
+                    Interlocked.Add(ref aggSkipped, sk);
+                    if (to) Interlocked.Exchange(ref aggTimedOut, 1);
+
+                    lock (syncLock) {
+                        if (ll.Count > 0) result.LargeFiles.AddRange(ll);
+                        if (ld.Count > 0) result.DupCandidates.AddRange(ld);
+                        if (b > 0) {
+                            SubEntry se = new SubEntry();
+                            se.Name = topDirNames[idx];
+                            se.Path = topDirs[idx];
+                            se.Size = b;
+                            se.IsDir = true;
+                            result.SubItems.Add(se);
+                        }
+                    }
+                });
+            }
+
+            result.SubItems.Sort(delegate(SubEntry a, SubEntry b) { return b.Size.CompareTo(a.Size); });
+            if (maxSubs > 0 && result.SubItems.Count > maxSubs) {
+                result.SubItems = result.SubItems.GetRange(0, maxSubs);
+            }
+            result.TotalBytes = aggBytes;
+            result.TotalFiles = aggFiles;
+            result.SkippedCount = aggSkipped;
+            result.TimedOut = (aggTimedOut != 0);
+            return result;
+        }
+
+        public static WeChatBucketResult ScanWeChatBuckets(string rootPath, int timeoutMs) {
+            WeChatBucketResult res = new WeChatBucketResult();
+            if (string.IsNullOrEmpty(rootPath)) return res;
+            Stopwatch sw = Stopwatch.StartNew();
+            Stack<string> dirStack = new Stack<string>();
+            Stack<int> catStack = new Stack<int>(); // 0=other, 1=video, 2=image, 3=file, 4=cache
+            dirStack.Push(rootPath.TrimEnd('\\'));
+            catStack.Push(0);
+            int checks = 0;
+
+            while (dirStack.Count > 0) {
+                checks++;
+                if ((checks & 63) == 0 && timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) break;
+                string curr = dirStack.Pop();
+                int cat = catStack.Pop();
+                string pattern = ToLongPath(curr).TrimEnd('\\') + "\\*";
+                WIN32_FIND_DATAW fd;
+                IntPtr h = FindFirstFileW(pattern, out fd);
+                if (h == INVALID_HANDLE_VALUE) continue;
+
+                try {
+                    do {
+                        string name = fd.cFileName;
+                        if (name == "." || name == "..") continue;
+                        uint attrs = fd.dwFileAttributes;
+                        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+
+                        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                            int nextCat = cat;
+                            if (nextCat == 0) {
+                                string lo = name.ToLowerInvariant();
+                                if (lo.Contains("video")) nextCat = 1;
+                                else if (lo.Contains("image") || lo.Contains("thumb") || lo.Contains("emoji") || lo.Contains("emotion")) nextCat = 2;
+                                else if (lo == "file" || lo.Contains("filerecv") || lo == "files") nextCat = 3;
+                                else if (lo.Contains("cache") || lo.Contains("temp") || lo.Contains("log") || lo.Contains("applet") || lo.Contains("xweb") || lo.Contains("wmpf")) nextCat = 4;
+                            }
+                            dirStack.Push(curr + "\\" + name);
+                            catStack.Push(nextCat);
+                        } else {
+                            if ((attrs & CLOUD_STUB_MASK) != 0) continue;
+                            long sz = (((long)fd.nFileSizeHigh) << 32) | (long)fd.nFileSizeLow;
+                            if (sz <= 0) continue;
+                            int fcat = cat;
+                            if (fcat == 0) {
+                                string lo = name.ToLowerInvariant();
+                                if (lo.EndsWith(".mp4") || lo.EndsWith(".mov") || lo.EndsWith(".avi")) fcat = 1;
+                                else if (lo.EndsWith(".jpg") || lo.EndsWith(".jpeg") || lo.EndsWith(".png") || lo.EndsWith(".gif") || lo.EndsWith(".webp")) fcat = 2;
+                                else if (lo.EndsWith(".tmp") || lo.EndsWith(".log")) fcat = 4;
+                            }
+                            if (fcat == 1) res.VideoBytes += sz;
+                            else if (fcat == 2) res.ImageBytes += sz;
+                            else if (fcat == 3) res.FileBytes += sz;
+                            else if (fcat == 4) res.CacheBytes += sz;
+                            else res.OtherBytes += sz;
+                        }
+                    } while (FindNextFileW(h, out fd));
+                } catch {} finally {
+                    FindClose(h);
+                }
+            }
+            return res;
+        }
+    }
+}
+'@
+    try {
+        Add-Type -TypeDefinition $FastEngineCs -Language CSharp -ErrorAction Stop
+        $script:UseFastEngine = $true
+    } catch {
+        $script:UseFastEngine = $false
+    }
+} else {
+    $script:UseFastEngine = $true
+}
+
+function Record-FileSignalRaw([string]$name, [string]$full, [int64]$sz, [datetime]$lastWrite) {
     $np = Get-NormPath $full
 
     # 1. 记录超大单文件 (>= MinLargeMB)
     if ($sz -ge $MinLargeBytes) {
         if (-not $SeenLarge.Contains($np)) {
             [void]$SeenLarge.Add($np)
-            $ext = $fi.Extension
+            $ext = ""
+            try { $ext = [System.IO.Path]::GetExtension($name) } catch {}
             if ([string]::IsNullOrEmpty($ext)) { $ext = "(无后缀)" }
             $meta = Get-LargeFileMeta $ext
             $risk = $meta[0]
@@ -401,16 +865,16 @@ function Record-FileSignals([System.IO.FileInfo]$fi, [int64]$sz) {
                 $tag = "系统或软件程序目录内的大文件（请勿手动删除）"
                 $cat = "apps"
             }
-            $daysOld = [math]::Max(0, [int](((Get-Date) - $fi.LastWriteTime).TotalDays))
+            $daysOld = [math]::Max(0, [int](((Get-Date) - $lastWrite).TotalDays))
             $LargeFiles.Add([ordered]@{
-                name         = $fi.Name
+                name         = $name
                 path         = $full
                 drive        = (Get-DriveMount $full)
                 bytes        = $sz
                 ext          = $ext.ToLower()
                 category     = $cat
                 days_old     = $daysOld
-                modified     = $fi.LastWriteTime.ToString("yyyy-MM-dd")
+                modified     = $lastWrite.ToString("yyyy-MM-dd")
                 risk         = $risk
                 risk_label   = $RiskLabels[$risk]
                 tag          = $tag
@@ -420,18 +884,18 @@ function Record-FileSignals([System.IO.FileInfo]$fi, [int64]$sz) {
         }
     }
 
-    # 2. 第 3 档：收集查重候选（按体积分桶，跳过系统/程序/回收站目录与 OneDrive 云占位文件）
+    # 2. 第 3 档：收集查重候选（按体积分桶，跳过系统/程序/回收站目录）
     if ($Tier -eq 3 -and $sz -ge $MinDupBytes -and $script:DupCandidateCount -lt $MaxDupCandidates) {
-        if (-not $SeenDupPaths.Contains($np) -and -not (Test-IsProtectedPath $np) -and -not (Test-IsCloudPlaceholder $fi)) {
+        if (-not $SeenDupPaths.Contains($np) -and -not (Test-IsProtectedPath $np)) {
             [void]$SeenDupPaths.Add($np)
             $script:DupCandidateCount++
-            $daysOld = [math]::Max(0, [int](((Get-Date) - $fi.LastWriteTime).TotalDays))
+            $daysOld = [math]::Max(0, [int](((Get-Date) - $lastWrite).TotalDays))
             $entry = [ordered]@{
-                name     = $fi.Name
+                name     = $name
                 path     = $full
                 drive    = (Get-DriveMount $full)
                 bytes    = $sz
-                modified = $fi.LastWriteTime.ToString("yyyy-MM-dd")
+                modified = $lastWrite.ToString("yyyy-MM-dd")
                 days_old = $daysOld
             }
             if (-not $SizeBuckets.ContainsKey($sz)) {
@@ -442,7 +906,29 @@ function Record-FileSignals([System.IO.FileInfo]$fi, [int64]$sz) {
     }
 }
 
+function Record-FileSignals([System.IO.FileInfo]$fi, [int64]$sz) {
+    if (Test-IsCloudPlaceholder $fi) { return }
+    Record-FileSignalRaw $fi.Name $fi.FullName $sz $fi.LastWriteTime
+}
+
 function Walk-Subtree([string]$dirPath, [int]$maxDepth = -1) {
+    if ($script:UseFastEngine) {
+        $remMs = [int]([math]::Max(1000.0, ($ScanPhaseTimeout - ((Get-Date) - $StartTime).TotalSeconds) * 1000.0))
+        try {
+            $fastRes = [DiskCleanerV3.FastWinScanner]::ScanDirectory(
+                $dirPath, $ClaimedPaths, $ProtectedPrefixes,
+                $MinLargeBytes, $MinDupBytes, ($Tier -eq 3),
+                $maxDepth, 0, $remMs
+            )
+            $script:TotalFilesScanned += [int64]$fastRes.TotalFiles
+            $script:SkippedCount += [int]$fastRes.SkippedCount
+            if ($fastRes.TimedOut) { $script:TimedOut = $true }
+            foreach ($lf in $fastRes.LargeFiles) { Record-FileSignalRaw $lf.Name $lf.Path $lf.Size $lf.LastWriteTime }
+            foreach ($df in $fastRes.DupCandidates) { Record-FileSignalRaw $df.Name $df.Path $df.Size $df.LastWriteTime }
+            return @{ bytes = [int64]$fastRes.TotalBytes; files = [int64]$fastRes.TotalFiles }
+        } catch {}
+    }
+
     [int64]$bytes = 0
     [int64]$files = 0
     $stack = New-Object 'System.Collections.Generic.Stack[object]'
@@ -460,6 +946,7 @@ function Walk-Subtree([string]$dirPath, [int]$maxDepth = -1) {
             if (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             foreach ($f in $di.EnumerateFiles()) {
                 try {
+                    if (Test-IsCloudPlaceholder $f) { continue }
                     $sz = [int64]$f.Length
                     $bytes += $sz
                     $files++
@@ -493,6 +980,7 @@ function Scan-TargetDir([string]$rootPath, [int]$maxSubs = 10, [int]$maxDepth = 
     if (Test-Path -LiteralPath $rootPath -PathType Leaf) {
         try {
             $fi = New-Object System.IO.FileInfo($rootPath)
+            if (Test-IsCloudPlaceholder $fi) { return @{ bytes = [int64]0; files = [int64]0; subs = @() } }
             $sz = [int64]$fi.Length
             $script:TotalFilesScanned++
             Record-FileSignals $fi $sz
@@ -501,6 +989,41 @@ function Scan-TargetDir([string]$rootPath, [int]$maxSubs = 10, [int]$maxDepth = 
             $script:SkippedCount++
             return @{ bytes = [int64]0; files = [int64]0; subs = @() }
         }
+    }
+
+    if ($script:UseFastEngine) {
+        $remMs = [int]([math]::Max(1000.0, ($ScanPhaseTimeout - ((Get-Date) - $StartTime).TotalSeconds) * 1000.0))
+        try {
+            $fastRes = [DiskCleanerV3.FastWinScanner]::ScanDirectory(
+                $rootPath, $ClaimedPaths, $ProtectedPrefixes,
+                $MinLargeBytes, $MinDupBytes, ($Tier -eq 3),
+                $maxDepth, $maxSubs, $remMs
+            )
+            $script:TotalFilesScanned += [int64]$fastRes.TotalFiles
+            $script:SkippedCount += [int]$fastRes.SkippedCount
+            if ($fastRes.TimedOut) { $script:TimedOut = $true }
+            foreach ($lf in $fastRes.LargeFiles) { Record-FileSignalRaw $lf.Name $lf.Path $lf.Size $lf.LastWriteTime }
+            foreach ($df in $fastRes.DupCandidates) { Record-FileSignalRaw $df.Name $df.Path $df.Size $df.LastWriteTime }
+            $fastSubs = New-Object 'System.Collections.Generic.List[object]'
+            foreach ($se in $fastRes.SubItems) {
+                if ($se.IsDir) {
+                    $kInfo = Match-AppKnowledge $se.Name
+                    $dispName = if ($null -ne $kInfo) { "$($kInfo.name) ($($se.Name))" } else { $se.Name }
+                    $note = if ($null -ne $kInfo) { $kInfo.reason } else { "" }
+                } else {
+                    $dispName = $se.Name
+                    $note = "单文件"
+                }
+                $fastSubs.Add([ordered]@{
+                    name         = $se.Name
+                    display_name = $dispName
+                    path         = $se.Path
+                    bytes        = [int64]$se.Size
+                    note         = $note
+                })
+            }
+            return @{ bytes = [int64]$fastRes.TotalBytes; files = [int64]$fastRes.TotalFiles; subs = $fastSubs.ToArray() }
+        } catch {}
     }
 
     [int64]$totalBytes = 0
@@ -515,6 +1038,7 @@ function Scan-TargetDir([string]$rootPath, [int]$maxSubs = 10, [int]$maxDepth = 
         foreach ($f in $di.EnumerateFiles()) {
             if (-not (Test-TimeLeft $ScanPhaseTimeout)) { break }
             try {
+                if (Test-IsCloudPlaceholder $f) { continue }
                 $sz = [int64]$f.Length
                 $totalBytes += $sz
                 $totalFiles++
@@ -1343,7 +1867,417 @@ function Build-OptimizationDiagnostics {
     }
 }
 
+# ==============================================================================
+# 5B. 隐形空间黑洞探测 (Windows.old / WSL2 & Docker vhdx / 卷影副本) + 微信/QQ 内部拆分 + 预聚合清理包
+# ==============================================================================
+$HiddenSpace = New-Object 'System.Collections.Generic.List[object]'
+$WeChatBreakdown = New-Object 'System.Collections.Generic.List[object]'
+$ActionGroups = New-Object 'System.Collections.Generic.List[object]'
+
+function Detect-HiddenSpace {
+    if (-not $ScanSysDrive) { return }
+
+    # 1) C:\Windows.old（系统大版本升级残留备份）
+    $winOldPath = Join-Path $SysDrive "Windows.old"
+    if (Test-Path -LiteralPath $winOldPath) {
+        $npOld = Get-NormPath $winOldPath
+        if (-not $ClaimedPaths.Contains($npOld)) {
+            $resOld = Scan-TargetDir $winOldPath 5 -1
+            [void]$ClaimedPaths.Add($npOld)
+            if ($resOld.bytes -ge (10L * 1024L * 1024L)) {
+                $reasonOld = "Windows 系统升级后保留的旧版本回退备份，通常占 10~30 GB（升级超 10 天或稳定后已无保留必要）。"
+                $tipOld = "不要直接手删！请打开「设置 -> 系统 -> 存储 -> 临时文件」，勾选「以前的 Windows 安装」一键安全释放。"
+                $HiddenSpace.Add([ordered]@{
+                    id         = "hidden_windows_old"
+                    name       = "旧版 Windows 系统升级残留 (Windows.old)"
+                    path       = $winOldPath
+                    drive      = $SysDrive
+                    bytes      = [int64]$resOld.bytes
+                    kind       = "windows_old"
+                    reason     = $reasonOld
+                    action_tip = $tipOld
+                })
+                $BaseItems.Add([ordered]@{
+                    id            = "win_windows_old"
+                    name          = "旧版 Windows 升级残留 (Windows.old)"
+                    path          = $winOldPath
+                    drive         = $SysDrive
+                    bytes         = [int64]$resOld.bytes
+                    file_count    = [int]$resOld.files
+                    category      = "apps"
+                    category_name = $CategoriesMeta["apps"].name
+                    kind          = "caution_dir"
+                    kind_label    = $KindLabels["caution_dir"]
+                    risk          = "caution"
+                    risk_label    = $RiskLabels["caution"]
+                    reason        = $reasonOld
+                    action_tip    = $tipOld
+                    days_old      = $null
+                    open_cmd      = ('explorer "{0}"' -f $winOldPath)
+                    sub_items     = @($resOld.subs)
+                })
+                $stepsOld = New-Object 'System.Collections.Generic.List[string]'
+                $stepsOld.Add("确认当前 Windows 系统运行稳定且无需回退到旧版本。")
+                $stepsOld.Add("打开「设置 -> 系统 -> 存储 -> 临时文件」，勾选「以前的 Windows 安装」后点击删除。")
+                $OptimizationPlan.Add([ordered]@{
+                    id           = "opt_windows_old"
+                    area         = "系统瘦身"
+                    title        = "通过系统磁盘清理移除 Windows.old 升级残留"
+                    impact_bytes = [int64]$resOld.bytes
+                    impact_label = ("预计立省 C 盘 {0}" -f (Fmt-Size $resOld.bytes))
+                    priority     = "高"
+                    description  = ("检测到系统升级遗留目录 C:\Windows.old，占用 {0}。通过系统自带清理工具可 100% 安全释放。" -f (Fmt-Size $resOld.bytes))
+                    steps        = $stepsOld.ToArray()
+                })
+            }
+        }
+    }
+
+    # 2) WSL2 与 Docker Desktop 虚拟硬盘 (ext4.vhdx / docker_data.vhdx)
+    $vhdxSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $vhdxList = New-Object 'System.Collections.Generic.List[object]'
+
+    $pkgRoot = Join-Path $LocalApp "Packages"
+    if (Test-Path -LiteralPath $pkgRoot) {
+        try {
+            $pdi = New-Object System.IO.DirectoryInfo($pkgRoot)
+            foreach ($sub in $pdi.EnumerateDirectories()) {
+                $cand = Join-Path (Join-Path $sub.FullName "LocalState") "ext4.vhdx"
+                if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                    $cnp = Get-NormPath $cand
+                    if ($vhdxSeen.Add($cnp)) {
+                        $fi = New-Object System.IO.FileInfo($cand)
+                        if ($fi.Length -ge (100L * 1024L * 1024L)) {
+                            $vhdxList.Add(@{ label = "WSL2 虚拟硬盘 ($($sub.Name))"; path = $cand; bytes = [int64]$fi.Length })
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    $dockerWslDirs = @(
+        (Join-Path $LocalApp "Docker\wsl"),
+        (Join-Path $HomeDir ".docker")
+    )
+    foreach ($dwd in $dockerWslDirs) {
+        if (-not (Test-Path -LiteralPath $dwd)) { continue }
+        try {
+            $foundV = Get-ChildItem -LiteralPath $dwd -Filter "*.vhdx" -Recurse -ErrorAction SilentlyContinue
+            foreach ($vf in $foundV) {
+                $vnp = Get-NormPath $vf.FullName
+                if ($vhdxSeen.Add($vnp) -and $vf.Length -ge (100L * 1024L * 1024L)) {
+                    $vhdxList.Add(@{ label = "Docker / WSL 虚拟磁盘 ($($vf.Name))"; path = $vf.FullName; bytes = [int64]$vf.Length })
+                }
+            }
+        } catch {}
+    }
+
+    $vhdxIdx = 0
+    [int64]$vhdxTotalBytes = 0
+    foreach ($v in ($vhdxList | Sort-Object -Property bytes -Descending | Select-Object -First 8)) {
+        if ($null -eq $v) { continue }
+        $vhdxIdx++
+        $vhdxTotalBytes += [int64]$v.bytes
+        $vReason = "WSL2 / Docker 虚拟硬盘只涨不缩，即使在 Linux 或容器内删了文件，Windows 侧体积也不会自动缩小。"
+        $vTip = "⚠️切勿直接删除 .vhdx！请先运行 wsl --shutdown，再用管理员 PowerShell 执行 Optimize-VHD 或 diskpart compact vdisk 安全压缩。"
+        $HiddenSpace.Add([ordered]@{
+            id         = "hidden_wsl_vhdx_$vhdxIdx"
+            name       = $v.label
+            path       = $v.path
+            drive      = (Get-DriveMount $v.path)
+            bytes      = [int64]$v.bytes
+            kind       = "wsl_vhdx"
+            reason     = $vReason
+            action_tip = $vTip
+        })
+        $vnp = Get-NormPath $v.path
+        if (-not $ClaimedPaths.Contains($vnp)) {
+            [void]$ClaimedPaths.Add($vnp)
+            $BaseItems.Add([ordered]@{
+                id            = "win_wsl_vhdx_$vhdxIdx"
+                name          = $v.label
+                path          = $v.path
+                drive         = (Get-DriveMount $v.path)
+                bytes         = [int64]$v.bytes
+                file_count    = 1
+                category      = "dev"
+                category_name = $CategoriesMeta["dev"].name
+                kind          = "protected"
+                kind_label    = $KindLabels["protected"]
+                risk          = "protected"
+                risk_label    = $RiskLabels["protected"]
+                reason        = $vReason
+                action_tip    = $vTip
+                days_old      = $null
+                open_cmd      = ('explorer /select,"{0}"' -f $v.path)
+                sub_items     = @()
+            })
+        }
+    }
+    if ($vhdxTotalBytes -ge (2L * 1024L * 1024L * 1024L)) {
+        $stepsV = New-Object 'System.Collections.Generic.List[string]'
+        $stepsV.Add("在终端运行 docker system prune（如使用 Docker）和 wsl --shutdown 关闭所有 Linux 子系统。")
+        $stepsV.Add("以管理员身份打开 PowerShell，运行 Optimize-VHD -Path `"<vhdx路径>`" -Mode Full（或使用 diskpart select vdisk + compact vdisk）压缩回收空洞空间。")
+        $OptimizationPlan.Add([ordered]@{
+            id           = "opt_wsl_vhdx_compact"
+            area         = "系统瘦身"
+            title        = "压缩 WSL2 / Docker 虚拟硬盘回收隐形空洞"
+            impact_bytes = $vhdxTotalBytes
+            impact_label = ("虚拟盘共占 {0}" -f (Fmt-Size $vhdxTotalBytes))
+            priority     = if ($vhdxTotalBytes -ge (15L * 1024L * 1024L * 1024L)) { "高" } else { "中" }
+            description  = ("发现 {0} 个 WSL2 / Docker 虚拟磁盘文件（合计 {1}），长期使用会产生大量已删文件留下的空洞，通过压缩可安全瘦身。" -f $vhdxIdx, (Fmt-Size $vhdxTotalBytes))
+            steps        = $stepsV.ToArray()
+        })
+    }
+
+    # 3) 可选只读检查卷影副本 / 系统还原点占用（非管理员静默跳过，绝不报错）
+    if ($Tier -ge 2) {
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = "vssadmin.exe"
+            $psi.Arguments = "list shadowstorage"
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            if ($null -ne $proc) {
+                $exited = $proc.WaitForExit(3000)
+                if ($exited -and $proc.ExitCode -eq 0) {
+                    $outTxt = $proc.StandardOutput.ReadToEnd()
+                    $m = [regex]::Match($outTxt, '(?i)(?:Used Shadow Copy Storage space|已用卷影副本存储空间)\s*:\s*([0-9\.]+)\s*(GB|MB|TB|KB)')
+                    if ($m.Success) {
+                        $val = [double]$m.Groups[1].Value
+                        $unit = $m.Groups[2].Value.ToUpper()
+                        [int64]$vssBytes = 0
+                        if ($unit -eq "TB") { $vssBytes = [int64]($val * 1024.0 * $GB) }
+                        elseif ($unit -eq "GB") { $vssBytes = [int64]($val * $GB) }
+                        elseif ($unit -eq "MB") { $vssBytes = [int64]($val * $MB) }
+                        elseif ($unit -eq "KB") { $vssBytes = [int64]($val * 1024.0) }
+                        if ($vssBytes -ge (500L * 1024L * 1024L)) {
+                            $vssReason = "Windows 系统还原点 / 卷影副本在后台占用的隐藏空间（普通文件管理器看不到）。"
+                            $vssTip = "打开「系统属性 -> 系统保护 -> 配置」，可删除旧还原点或调低最大使用量比例。"
+                            $HiddenSpace.Add([ordered]@{
+                                id         = "hidden_vss"
+                                name       = "系统还原点 / 卷影副本 (Shadow Storage)"
+                                path       = $SysDrive
+                                drive      = $SysDrive
+                                bytes      = $vssBytes
+                                kind       = "shadow_storage"
+                                reason     = $vssReason
+                                action_tip = $vssTip
+                            })
+                        }
+                    }
+                } else {
+                    try { $proc.Kill() } catch {}
+                }
+            }
+        } catch {}
+    }
+}
+
+function Analyze-WeChatAndQQBreakdown {
+    $chatIds = @("win_wechat_old", "win_wechat_new", "win_qq")
+    foreach ($it in $BaseItems) {
+        if ($it.id -notin $chatIds) { continue }
+        if ($it.bytes -lt (50L * 1024L * 1024L)) { continue }
+        $p = $it.path
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+
+        [int64]$vB = 0; [int64]$iB = 0; [int64]$fB = 0; [int64]$cB = 0; [int64]$oB = 0
+        if ($script:UseFastEngine) {
+            try {
+                $wb = [DiskCleanerV3.FastWinScanner]::ScanWeChatBuckets($p, 8000)
+                $vB = [int64]$wb.VideoBytes
+                $iB = [int64]$wb.ImageBytes
+                $fB = [int64]$wb.FileBytes
+                $cB = [int64]$wb.CacheBytes
+                $oB = [int64]$wb.OtherBytes
+            } catch {}
+        } else {
+            # 纯 PowerShell 降级快速分桶（按常见子目录关键词统计）
+            try {
+                $dirs = Get-ChildItem -LiteralPath $p -Directory -Recurse -Depth 3 -ErrorAction SilentlyContinue
+                foreach ($d in $dirs) {
+                    $lo = $d.Name.ToLower()
+                    if ($lo -match 'video') { $vB += (Walk-Subtree $d.FullName 2).bytes }
+                    elseif ($lo -match 'image|thumb|emoji|emotion') { $iB += (Walk-Subtree $d.FullName 2).bytes }
+                    elseif ($lo -eq 'file' -or $lo -match 'filerecv') { $fB += (Walk-Subtree $d.FullName 2).bytes }
+                    elseif ($lo -match 'cache|temp|applet|xweb') { $cB += (Walk-Subtree $d.FullName 2).bytes }
+                }
+            } catch {}
+            $oB = [int64]([math]::Max(0L, ($it.bytes - ($vB + $iB + $fB + $cB))))
+        }
+
+        $knownSum = $vB + $iB + $fB + $cB
+        if ($knownSum -le 0) { continue }
+        if (($knownSum + $oB) -lt $it.bytes) { $oB = [int64]($it.bytes - $knownSum) }
+
+        $buckets = New-Object 'System.Collections.Generic.List[object]'
+        $subList = New-Object 'System.Collections.Generic.List[object]'
+        $defs = @(
+            @{ key = "video"; name = "群视频与小视频 (Video)"; bytes = $vB; note = "最占空间的微信/QQ视频，可在软件内「存储空间管理」按群清理" },
+            @{ key = "image"; name = "聊天图片与表情 (Image)"; bytes = $iB; note = "自动下载的聊天原图与表情缓存" },
+            @{ key = "file";  name = "接收文件 (File)"; bytes = $fB; note = "聊天收发的文档/表格/压缩包，清理前确认重要文件已另存" },
+            @{ key = "cache"; name = "缓存与临时数据 (Cache/Temp)"; bytes = $cB; note = "小程序、内置浏览器与临时缓存，在软件内可一键无损清除" },
+            @{ key = "other"; name = "其他聊天数据与数据库"; bytes = $oB; note = "聊天记录索引数据库等核心数据，切勿手动删除" }
+        )
+        foreach ($bd in ($defs | Sort-Object -Property bytes -Descending)) {
+            if ($bd.bytes -lt (5L * 1024L * 1024L)) { continue }
+            $buckets.Add([ordered]@{
+                key   = $bd.key
+                name  = $bd.name
+                bytes = [int64]$bd.bytes
+            })
+            $subList.Add([ordered]@{
+                name         = $bd.key
+                display_name = $bd.name
+                path         = $p
+                bytes        = [int64]$bd.bytes
+                note         = $bd.note
+            })
+        }
+        if ($subList.Count -gt 0) {
+            $it["sub_items"] = $subList.ToArray()
+            $WeChatBreakdown.Add([ordered]@{
+                app         = $it.name
+                path        = $p
+                drive       = $it.drive
+                total_bytes = [int64]$it.bytes
+                buckets     = $buckets.ToArray()
+            })
+        }
+    }
+}
+
+function Build-ActionGroups {
+    $minGroupBytes = 20L * 1024L * 1024L
+
+    # 1) group_old_installers: Downloads & Desktop 中的安装包 (>= 20 MB)
+    $instPaths = New-Object 'System.Collections.Generic.List[string]'
+    $instNames = New-Object 'System.Collections.Generic.List[string]'
+    [int64]$instBytes = 0
+    $instExts = @(".exe", ".msi", ".iso", ".dmg", ".pkg", ".ipsw")
+    $archPaths = New-Object 'System.Collections.Generic.List[string]'
+    $archNames = New-Object 'System.Collections.Generic.List[string]'
+    [int64]$archBytes = 0
+    $archExts = @(".zip", ".rar", ".7z", ".tar", ".gz")
+    $seenGroupFile = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    if ($ScanSysDrive) {
+        $dlDir = Join-Path $HomeDir "Downloads"
+        $dkDir = Join-Path $HomeDir "Desktop"
+        foreach ($scanD in @(@{ p = $dlDir; allowArch = $true }, @{ p = $dkDir; allowArch = $false })) {
+            if (-not (Test-Path -LiteralPath $scanD.p)) { continue }
+            try {
+                $di = New-Object System.IO.DirectoryInfo($scanD.p)
+                foreach ($f in $di.EnumerateFiles()) {
+                    try {
+                        if (Test-IsCloudPlaceholder $f) { continue }
+                        $np = Get-NormPath $f.FullName
+                        if (-not $seenGroupFile.Add($np)) { continue }
+                        $ext = $f.Extension.ToLower()
+                        $sz = [int64]$f.Length
+                        $age = [math]::Max(0, [int](((Get-Date) - $f.LastWriteTime).TotalDays))
+                        if ($ext -in $instExts -and $sz -ge (20L * 1024L * 1024L)) {
+                            $instPaths.Add($f.FullName)
+                            $instNames.Add($f.Name)
+                            $instBytes += $sz
+                        } elseif ($scanD.allowArch -and ($ext -in $archExts) -and $sz -ge (50L * 1024L * 1024L) -and $age -ge 60) {
+                            $archPaths.Add($f.FullName)
+                            $archNames.Add($f.Name)
+                            $archBytes += $sz
+                        }
+                    } catch {}
+                }
+            } catch {}
+        }
+    }
+
+    if ($instPaths.Count -gt 0 -and $instBytes -ge $minGroupBytes) {
+        $ActionGroups.Add([ordered]@{
+            id           = "group_old_installers"
+            title        = ("下载/桌面安装包汇总 ({0} 个)" -f $instPaths.Count)
+            count        = $instPaths.Count
+            bytes        = $instBytes
+            risk         = "caution"
+            reason       = "下载和桌面目录中体积 >= 20MB 的软件安装包/镜像（.exe/.msi/.iso），软件装完后原安装包通常不再需要。"
+            paths        = $instPaths.ToArray()
+            sample_names = @($instNames | Select-Object -First 5)
+        })
+    }
+
+    if ($archPaths.Count -gt 0 -and $archBytes -ge $minGroupBytes) {
+        $ActionGroups.Add([ordered]@{
+            id           = "group_old_archives"
+            title        = ("下载目录旧压缩包 ({0} 个，超 60 天未动)" -f $archPaths.Count)
+            count        = $archPaths.Count
+            bytes        = $archBytes
+            risk         = "caution"
+            reason       = "下载目录里超过 60 天未修改且 >= 50MB 的压缩包（.zip/.rar/.7z），如已解压可一并清理。"
+            paths        = $archPaths.ToArray()
+            sample_names = @($archNames | Select-Object -First 5)
+        })
+    }
+
+    # 3) group_all_dups: 所有重复文件组的多余副本（始终保留每组索引 0 的最新一份）
+    if ($DuplicateGroups.Count -gt 0) {
+        $dupPaths = New-Object 'System.Collections.Generic.List[string]'
+        $dupNames = New-Object 'System.Collections.Generic.List[string]'
+        [int64]$dupBytes = 0
+        foreach ($dg in $DuplicateGroups) {
+            if ($null -eq $dg.files -or $dg.files.Count -lt 2) { continue }
+            $dupNames.Add($dg.file_name)
+            for ($ci = 1; $ci -lt $dg.files.Count; $ci++) {
+                $dupPaths.Add([string]$dg.files[$ci].path)
+                $dupBytes += [int64]$dg.size_each
+            }
+        }
+        if ($dupPaths.Count -gt 0 -and $dupBytes -ge $minGroupBytes) {
+            $ActionGroups.Add([ordered]@{
+                id           = "group_all_dups"
+                title        = ("全部重复文件多余副本 ({0} 组共 {1} 份)" -f $DuplicateGroups.Count, $dupPaths.Count)
+                count        = $dupPaths.Count
+                bytes        = $dupBytes
+                risk         = "caution"
+                reason       = "SHA-256 指纹完全一致的冗余副本，执行清理时自动保留每组最新的一份，仅将多余副本移入回收站。"
+                paths        = $dupPaths.ToArray()
+                sample_names = @($dupNames | Select-Object -First 5)
+            })
+        }
+    }
+
+    # 4) group_all_orphans: 全部疑似已卸载软件残留目录
+    if ($OrphanApps.Count -gt 0) {
+        $orphPaths = New-Object 'System.Collections.Generic.List[string]'
+        $orphNames = New-Object 'System.Collections.Generic.List[string]'
+        [int64]$orphBytes = 0
+        foreach ($oa in $OrphanApps) {
+            $orphPaths.Add([string]$oa.path)
+            $orphNames.Add([string]$oa.app_name)
+            $orphBytes += [int64]$oa.bytes
+        }
+        if ($orphPaths.Count -gt 0 -and $orphBytes -ge $minGroupBytes) {
+            $ActionGroups.Add([ordered]@{
+                id           = "group_all_orphans"
+                title        = ("疑似已卸载软件残留合集 ({0} 个)" -f $orphPaths.Count)
+                count        = $orphPaths.Count
+                bytes        = $orphBytes
+                risk         = "caution"
+                reason       = "交叉比对系统已安装应用列表后发现的 AppData/ProgramData 疑似残留目录，确认不再使用后可一键移入回收站。"
+                paths        = $orphPaths.ToArray()
+                sample_names = @($orphNames | Select-Object -First 5)
+            })
+        }
+    }
+}
+
+Detect-HiddenSpace
+Analyze-WeChatAndQQBreakdown
 Build-OptimizationDiagnostics
+Build-ActionGroups
 
 # ==============================================================================
 # 6. 汇总统计、分类、Treemap、Top 6、统一总表 (master_table)
@@ -1702,6 +2636,9 @@ $Report = [ordered]@{
     orphan_apps       = $OrphanApps.ToArray()
     duplicate_groups  = $DuplicateGroups.ToArray()
     optimization_plan = $OptimizationPlan.ToArray()
+    hidden_space      = $HiddenSpace.ToArray()
+    wechat_breakdown  = $WeChatBreakdown.ToArray()
+    action_groups     = $ActionGroups.ToArray()
 }
 
 # ==============================================================================
@@ -1926,6 +2863,160 @@ if (-not [string]::IsNullOrEmpty($JsonParent) -and -not (Test-Path -LiteralPath 
     [void](New-Item -ItemType Directory -Path $JsonParent -Force)
 }
 [System.IO.File]::WriteAllText($JsonFullPath, $JsonText, $Utf8NoBom)
+
+# 输出超精简 ai_brief.json (<= 5~6 KB，省 85%+ AI 上下文 Token)
+if (-not [string]::IsNullOrWhiteSpace($BriefOut)) {
+    $BriefPath = $BriefOut
+    if ($BriefOut.Equals("auto", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $jDir = Split-Path -Parent $JsonFullPath
+        $jStem = [System.IO.Path]::GetFileNameWithoutExtension($JsonFullPath)
+        $BriefPath = Join-Path $jDir ($jStem + "_brief.json")
+    }
+
+    $safePackItems = New-Object 'System.Collections.Generic.List[object]'
+    [int64]$safePackTotal = 0
+    $safePackCount = 0
+    foreach ($row in $Report.master_table) {
+        if ($row.risk -eq "safe" -and ($row.kind -notin @("large_file", "stale", "duplicate"))) {
+            $safePackTotal += [int64]$row.bytes
+            $safePackCount++
+            if ($safePackItems.Count -lt 10) {
+                $safePackItems.Add([ordered]@{
+                    id    = $row.id
+                    name  = $row.name
+                    bytes = [int64]$row.bytes
+                    kind  = $row.kind
+                })
+            }
+        }
+    }
+
+    $compactGroups = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($ag in $ActionGroups) {
+        $sNames = if ($null -eq $ag.sample_names) { @() } else { @($ag.sample_names) }
+        $compactGroups.Add([ordered]@{
+            id           = $ag.id
+            title        = $ag.title
+            count        = [int]$ag.count
+            bytes        = [int64]$ag.bytes
+            risk         = $ag.risk
+            reason       = $ag.reason
+            sample_names = $sNames
+        })
+    }
+
+    $compactHidden = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($hs in $HiddenSpace) {
+        $compactHidden.Add([ordered]@{
+            id         = $hs.id
+            name       = $hs.name
+            path       = $hs.path
+            drive      = $hs.drive
+            bytes      = [int64]$hs.bytes
+            kind       = $hs.kind
+            action_tip = $hs.action_tip
+        })
+    }
+
+    $compactWeChat = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($wb in $WeChatBreakdown) {
+        $compactWeChat.Add([ordered]@{
+            app         = $wb.app
+            drive       = $wb.drive
+            total_bytes = [int64]$wb.total_bytes
+            buckets     = @($wb.buckets)
+        })
+    }
+
+    $topUnknown = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($row in $SortedBase) {
+        if ($topUnknown.Count -ge 8) { break }
+        if ($row.risk -eq "caution" -and $row.kind -notin @("orphan", "duplicate")) {
+            $topUnknown.Add([ordered]@{
+                id       = $row.id
+                name     = $row.name
+                path     = $row.path
+                drive    = $row.drive
+                bytes    = [int64]$row.bytes
+                category = $row.category
+            })
+        }
+    }
+
+    $topOrph = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($oa in ($OrphanApps | Select-Object -First 10)) {
+        if ($null -eq $oa) { continue }
+        $topOrph.Add([ordered]@{
+            id       = $oa.id
+            app_name = $oa.app_name
+            path     = $oa.path
+            drive    = $oa.drive
+            bytes    = [int64]$oa.bytes
+        })
+    }
+
+    $topDups = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($dg in ($DuplicateGroups | Select-Object -First 8)) {
+        if ($null -eq $dg) { continue }
+        $keepP = if ($null -ne $dg.files -and $dg.files.Count -gt 0) { [string]$dg.files[0].path } else { "" }
+        $topDups.Add([ordered]@{
+            id                = $dg.id
+            file_name         = $dg.file_name
+            size_each         = [int64]$dg.size_each
+            copies            = [int]$dg.copies
+            reclaimable_bytes = [int64]$dg.reclaimable_bytes
+            keep_path         = $keepP
+        })
+    }
+
+    $compactOpt = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($op in $Report.optimization_plan) {
+        $compactOpt.Add([ordered]@{
+            id           = $op.id
+            area         = $op.area
+            title        = $op.title
+            priority     = $op.priority
+            impact_label = $op.impact_label
+        })
+    }
+
+    $BriefObj = [ordered]@{
+        meta = [ordered]@{
+            os                  = "Windows"
+            tier                = $Tier
+            tier_name           = $TierName
+            drives_scanned      = $SelectedDrives.ToArray()
+            elapsed_seconds     = $Elapsed
+            timed_out           = $script:TimedOut
+            unit_base           = $UnitBase
+            total_files_scanned = [int64]$script:TotalFilesScanned
+            fast_engine         = $script:UseFastEngine
+        }
+        disks             = $Disks.ToArray()
+        summary           = $Report.summary
+        part1_safe_pack   = [ordered]@{
+            total_bytes = $safePackTotal
+            count       = $safePackCount
+            items       = $safePackItems.ToArray()
+        }
+        action_groups     = $compactGroups.ToArray()
+        hidden_space      = $compactHidden.ToArray()
+        wechat_breakdown  = $compactWeChat.ToArray()
+        top_unknown_dirs  = $topUnknown.ToArray()
+        top_orphans       = $topOrph.ToArray()
+        top_duplicates    = $topDups.ToArray()
+        optimization_plan = $compactOpt.ToArray()
+    }
+
+    $BriefJsonText = $BriefObj | ConvertTo-Json -Depth 7 -Compress
+    $BriefFullPath = [System.IO.Path]::GetFullPath($BriefPath)
+    $BriefParent = Split-Path -Parent $BriefFullPath
+    if (-not [string]::IsNullOrEmpty($BriefParent) -and -not (Test-Path -LiteralPath $BriefParent)) {
+        [void](New-Item -ItemType Directory -Path $BriefParent -Force)
+    }
+    [System.IO.File]::WriteAllText($BriefFullPath, $BriefJsonText, $Utf8NoBom)
+    Write-Output "AI 精简摘要: $BriefFullPath"
+}
 
 if (-not [string]::IsNullOrEmpty($HtmlOut)) {
     $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path

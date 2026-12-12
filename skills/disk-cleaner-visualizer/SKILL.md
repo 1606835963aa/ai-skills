@@ -22,11 +22,11 @@ description: 全盘硬盘空间体检、对话式安全清理与优化顾问（�
 
 ## 内置文件说明（相对当前技能目录）
 
-- `scripts/scan_disk.py`：macOS / Windows / Linux 通用零依赖只读扫描器（仅用 Python 标准库），支持 `--list-drives` 秒级盘符探测、1/2/3 三档全盘扫描、多盘指定，以及一步导出结构化 `JSON` 与交互式 `HTML` 报告。
-- `scripts/scan_disk_win.ps1`：Windows 原生零依赖 PowerShell 兜底扫描器（无需安装 Python，Windows 10/11 直接可用），支持 `-ListDrives`、`-Tier`、`-Drives`、`-InsightsPath` 并输出完全一致的 `JSON` 与 `HTML` 报告。
-- `scripts/build_dashboard.py`：将扫描结果 `JSON` 与 AI 诊断 `ai_insights.json` 无损注入内置模板，重新生成最终交互式 `HTML` 报告（绝不篡改真实体积与路径）。
-- `scripts/safe_clean.py`：macOS / Windows / Linux 通用零依赖安全清理执行器（必须显式传 `--yes` 才执行，默认 `--mode trash` 移入废纸篓/回收站可撤回，内置系统与个人核心目录硬拦截保护，支持 `--all-safe`、`--ids`、`--paths`、`--dry-run`）。
-- `scripts/safe_clean_win.ps1`：Windows 原生零依赖 PowerShell 安全清理执行器（必须显式传 `-Yes` 才执行，默认 `-Mode trash` 移入 Windows 回收站，内置硬拦截保护，支持 `-AllSafe`、`-Ids`、`-Paths`、`-DryRun`）。
+- `scripts/scan_disk.py`：macOS / Windows / Linux 通用零依赖多线程只读扫描器（仅用 Python 标准库），支持 `--list-drives` 秒级盘符探测、1/2/3 三档全盘扫描、APFS/稀疏文件真实物理体积校准与云盘占位符保护、隐藏空间黑洞与微信/QQ 内部细分检测，以及一步导出完整 `JSON`、超精简摘要 `--brief-out`（3～6 KB，省 85%+ Token）与交互式 `HTML` 报告。
+- `scripts/scan_disk_win.ps1`：Windows 原生零依赖 PowerShell 高速兜底扫描器（内置 C# 并发加速引擎并支持优雅回退，无需安装 Python，Windows 10/11 直接可用），支持 `-ListDrives`、`-Tier`、`-Drives`、`-BriefOut`、`-InsightsPath` 并输出完全一致的 `JSON`、`ai_brief.json` 与 `HTML` 报告。
+- `scripts/build_dashboard.py`：将完整扫描结果 `JSON` 与 AI 诊断 `ai_insights.json` 无损注入内置模板，重新生成最终交互式 `HTML` 报告（绝不篡改真实体积与路径）。
+- `scripts/safe_clean.py`：macOS / Windows / Linux 通用零依赖安全清理执行器（必须显式传 `--yes` 才执行，默认 `--mode trash` 移入废纸篓/回收站可撤回，内置系统与个人核心目录硬拦截保护，支持 `--all-safe`、单条目 `--ids`、预聚合分组 `--ids "group_*"`、`--paths`、`--dry-run`）。
+- `scripts/safe_clean_win.ps1`：Windows 原生零依赖 PowerShell 安全清理执行器（必须显式传 `-Yes` 才执行，默认 `-Mode trash` 移入 Windows 回收站，内置硬拦截保护，支持 `-AllSafe`、单条目或预聚合分组 `-Ids "group_*"`、`-Paths`、`-DryRun`）。
 - `assets/dashboard_template.html`：100% 离线可用的高颜值交互式网页报告模板（含多盘容量总览与分段空间条、可下钻交互式空间分布图、Top 空间占用大户、支持多标签筛选与勾选测算的汇总总表、重复文件分组视图、全面优化方案卡片、明暗主题切换与一键导出 CSV 总表）。
 
 ---
@@ -65,9 +65,9 @@ description: 全盘硬盘空间体检、对话式安全清理与优化顾问（�
 
 ---
 
-### Step 1 — 执行内置只读扫描
+### Step 1 — 执行内置只读扫描（同步输出极简 `ai_brief.json` 省 85%+ Token）
 
-根据用户确认的档位（`<1|2|3>`）和盘符范围（`<ALL或逗号分隔盘符>`），调用内置脚本执行只读扫描。最终网页报告默认输出到用户桌面 `电脑硬盘体检报告.html`（若桌面不可写则输出到当前工作目录），中间 JSON 存放到系统临时目录（后续 Step 4 清理时也会读取同一份 `disk_scan_summary.json`）。
+根据用户确认的档位（`<1|2|3>`）和盘符范围（`<ALL或逗号分隔盘符>`），调用内置脚本执行只读扫描。**务必同时传入 `--brief-out` / `-BriefOut`** 生成 3～6 KB 的超精简 AI 摘要 `ai_brief.json`；最终网页报告默认输出到用户桌面 `电脑硬盘体检报告.html`（若桌面不可写则输出到当前工作目录），完整扫描 JSON（`disk_scan_summary.json`）存放到系统临时目录供渲染脚本与 Step 4 安全清理脚本读取。
 
 - **macOS / Linux**：
   ```bash
@@ -75,38 +75,41 @@ description: 全盘硬盘空间体检、对话式安全清理与优化顾问（�
     --tier <1|2|3> \
     --drives "<ALL或逗号分隔盘符，如 / 或 /,/Volumes/SSD>" \
     --json "/tmp/disk_scan_summary.json" \
+    --brief-out "/tmp/ai_brief.json" \
     --html "$HOME/Desktop/电脑硬盘体检报告.html"
   ```
 
 - **Windows**（优先 Python；无 Python 环境直接用内置 PowerShell，零依赖）：
   ```powershell
   # 方式 A：已安装 Python
-  python scripts\scan_disk.py --tier <1|2|3> --drives "<ALL或逗号分隔盘符，如 C:\,D:\>" --json "$env:TEMP\disk_scan_summary.json" --html "$env:USERPROFILE\Desktop\电脑硬盘体检报告.html"
+  python scripts\scan_disk.py --tier <1|2|3> --drives "<ALL或逗号分隔盘符，如 C:\,D:\>" --json "$env:TEMP\disk_scan_summary.json" --brief-out "$env:TEMP\ai_brief.json" --html "$env:USERPROFILE\Desktop\电脑硬盘体检报告.html"
 
   # 方式 B：未安装 Python（Windows 10/11 原生直接可用）
-  powershell -ExecutionPolicy Bypass -File scripts\scan_disk_win.ps1 -Tier <1|2|3> -Drives "<ALL或逗号分隔盘符，如 C:\,D:\>" -JsonOut "$env:TEMP\disk_scan_summary.json" -HtmlOut "$env:USERPROFILE\Desktop\电脑硬盘体检报告.html"
+  powershell -ExecutionPolicy Bypass -File scripts\scan_disk_win.ps1 -Tier <1|2|3> -Drives "<ALL或逗号分隔盘符，如 C:\,D:\>" -JsonOut "$env:TEMP\disk_scan_summary.json" -BriefOut "$env:TEMP\ai_brief.json" -HtmlOut "$env:USERPROFILE\Desktop\电脑硬盘体检报告.html"
   ```
 
 ---
 
-### Step 2 — 按档位进行 AI 诊断与专家会诊（只写精简 `ai_insights.json`，绝不碰 HTML！）
+### Step 2 — 只读 `ai_brief.json` 做按档位 AI 诊断（绝不读完整大 JSON、绝不碰 HTML！）
 
-读取 Step 1 生成的 `disk_scan_summary.json`（精简摘要，仅数十 KB）。**绝对不要改动任何真实体积数字和路径，绝对不要手改 HTML 源码**，按所选档位执行对应诊断：
+> **省 Token 铁律**：本步**只读取 3～6 KB 的 `ai_brief.json`**（包含 `meta`、`disks`、`summary`、`part1_safe_pack`、`action_groups`、`hidden_space`、`wechat_breakdown`、`top_unknown_dirs`、`top_orphans`、`top_duplicates`、`optimization_plan`），**严禁把动辄上百 KB 的完整 `disk_scan_summary.json` 读入对话上下文**（可节省 85%～90% Token！）。仅在调用 `build_dashboard.py --input` 渲染报告或 `safe_clean.py --scan-json` 执行清理时，将完整 `disk_scan_summary.json` 路径传给脚本。
+
+**绝对不要改动任何真实体积数字和路径，绝对不要手改 HTML 源码**，按所选档位执行对应诊断：
 
 - **第 1 档 · 轻量快清**：
-  - 快速审阅 `disk_scan_summary.json`。若脚本生成的默认总评已清晰准确，可直接沿用 Step 1 的 HTML 报告；若需补充更贴合当前电脑的一句话结论，仅编写极简 `ai_insights.json`（含 `headline` 与 `bullets`）并调用渲染脚本更新报告。
+  - 快速审阅 `ai_brief.json`。若脚本生成的默认总评已清晰准确，可直接沿用 Step 1 的 HTML 报告；若需补充更贴合当前电脑的一句话结论，仅编写极简 `ai_insights.json`（含 `headline` 与 `bullets`）并调用渲染脚本更新报告。
 
 - **第 2 档 · 深度扫雷**：
-  - 重点排查 `master_table` 中尚未自动解释清楚的较大未知目录，以及 `orphan_apps` 中的疑似卸载残留。
+  - 重点排查 `ai_brief.json` 中的 `top_unknown_dirs`（较大未知目录）、`top_orphans`（疑似卸载残留）、`hidden_space`（隐藏黑洞）与 `wechat_breakdown`（微信/QQ 细分）。
   - 编写 `ai_insights.json`（含 `headline`、`bullets`、`item_notes`），把生僻英文路径翻译成普通人一眼看懂的中文说明，并写清安全处理建议，随后调用内置脚本无损渲染。
 
 - **第 3 档 · 终极全盘优化（全盘多专家会诊）**：
-  - 围绕以下 **3 个专家视角**对 `disk_scan_summary.json` 进行全面深审：
+  - 围绕以下 **3 个专家视角**对 `ai_brief.json` 进行全面深审：
     - **并发 / 降级规则**：如果当前 AI 运行环境支持派生子智能体（Subagent），请**并发启动 3 个子智能体**分别承担一个专家视角，各自产出结构化审阅结论；如果当前环境不支持子智能体，则在主会话中**依次完成全部 3 个专家视角的审查**，平滑降级，绝不报错或遗漏任何视角。
-    1. **软件残留与系统优化专家**：深审 `orphan_apps`、未知大目录与系统瘦身项（如微信/QQ/剪映聊天与缓存迁盘、Windows 休眠文件 `hiberfil.sys`、Xcode/Docker/Homebrew/pip/npm 等开发工具缓存），分辨真残留与不可删的系统/运行库组件。
-    2. **重复文件与堆积审计专家**：深审 `duplicate_groups` 与长期吃灰大文件（`stale`），结合所在目录、修改时间与文件名，明确给出每一组“**建议保留哪一份、建议清理哪一份**”的实操判断。
+    1. **软件残留与系统优化专家**：深审 `top_orphans`、`top_unknown_dirs`、`hidden_space`（macOS APFS 本地快照、`Docker.raw`、Windows `C:\Windows.old`、WSL2 `ext4.vhdx`）与 `wechat_breakdown` 等系统瘦身项，分辨真残留与不可删的系统/运行库组件。
+    2. **重复文件与堆积审计专家**：深审 `top_duplicates`、`action_groups`（旧安装包/旧压缩包/重复副本汇总）与长期吃灰大文件，明确给出每一类“**建议保留哪一份、建议清理哪一份**”的实操判断。
     3. **目录整理与空间规划专家**：结合桌面/下载目录混乱度以及各硬盘剩余空间分布，给出具体可落地的文件夹归档规范与多盘空间分配方案（例如将大体积媒体/素材/聊天记录从紧张的系统盘迁移至充裕的数据盘）。
-  - 将 3 位专家的结论整合为一份统一的 `ai_insights.json`（包含 `headline`、`bullets`、`item_notes`、`optimization_plan`），然后调用渲染脚本生成包含完整汇总总表与优化路线图的最终 HTML 报告。
+  - 将 3 位专家的结论整合为一份统一的 `ai_insights.json`（包含 `headline`、`bullets`、`item_notes`、`optimization_plan`），然后调用渲染脚本（传入完整 `disk_scan_summary.json` + `ai_insights.json`）生成包含完整汇总总表与优化路线图的最终 HTML 报告。
 
 #### `ai_insights.json` 参考结构（按档位按需填写字段）
 
@@ -181,11 +184,12 @@ description: 全盘硬盘空间体检、对话式安全清理与优化顾问（�
        > **「这 XX.X GB 是 100% 不影响个人资料和聊天记录的纯垃圾，要我现在直接帮你清掉吗？（默认移入废纸篓/回收站，随时可反悔）」**
 
    - **第二部分：🟡 最多 3～5 个同类合并的高价值拍板问题**
-     - 将 `caution` 目录、`orphan_apps`（疑似卸载残留）、`duplicate_groups`（重复大文件）、`stale`（长期吃灰文件）与旧安装包等按**同类合并**并按**节省空间从大到小排序**，只提炼出**最多 3～5 个编号问题（`1.`～`5.`）**，例如：
-       1. **旧安装包/压缩包合并**：如「下载目录里 X 个超过半年的安装包/压缩包共 XX GB，要不要一起移进废纸篓？」
-       2. **重复大文件合并**：如「揪出 X 组一模一样的重复大文件，每组只保留最新一份、清理多余副本可省 XX GB，要不要处理？」*(执行 `safe_clean.py --ids "dup_1,dup_2"` 会自动保留最新一份，仅将多余副本移入废纸篓)*
-       3. **疑似卸载软件残留合并**：合并列出这几个软件名与总大小，让用户一眼确认哪些已经不用、可以一并清理。
-       4. **微信/QQ/钉钉/飞书/剪映等特殊大户**：明确说明**不能暴力删文件夹**（内置安全脚本也会硬拦截其根目录防止误伤聊天记录），询问用户是否需要给出「2 步软件内无损清缓存 / 迁盘指引」。
+     - 优先直接利用 `ai_brief.json` 里预聚合好的 `action_groups`、`hidden_space`、`wechat_breakdown` 以及 `top_orphans`/`top_duplicates`，按**同类合并**并按**节省空间从大到小排序**，只提炼出**最多 3～5 个编号问题（`1.`～`5.`）**，例如：
+       1. **旧安装包 / 旧压缩包合并**（对应 `group_old_installers` / `group_old_archives`）：如「下载目录里 X 个旧安装包共 XX GB，要不要一起移进废纸篓？」
+       2. **重复大文件合并**（对应 `group_all_dups`）：如「揪出 X 组一模一样的重复大文件，每组只保留最新一份、清理多余副本可省 XX GB，要不要一起处理？」*(执行 `safe_clean` 传入 `group_all_dups` 或单个 `dup_1` 均会自动保留最新一份，仅将多余副本移入废纸篓)*
+       3. **疑似卸载软件残留合并**（对应 `group_all_orphans`）：合并列出这几个软件名与总大小，让用户一眼确认哪些已经不用、可以一并清理。
+       4. **隐藏空间黑洞**（若 `hidden_space` 检出较大项）：如 macOS APFS 本地时间机器快照、`Docker.raw`、Windows `C:\Windows.old` 或 WSL2 虚拟盘 `ext4.vhdx`，点出精确占用 GB 并询问是否需要对应安全瘦身指引。
+       5. **微信/QQ/钉钉/飞书/剪映等特殊大户**（若 `wechat_breakdown` 有细分数据，直接点出如「微信共占 XX GB，其中群视频占 XX GB、接收文件占 XX GB、图片占 XX GB」）：明确说明**不能暴力删文件夹**（内置安全脚本也会硬拦截其根目录防止误伤聊天记录），询问是否需要给出「2 步软件内无损清缓存 / 迁盘指引」。
      - 引导用户直接用一句话回复拍板（如「无损包清掉，第 1、2 项也清，第 3 项留着」），并补充：
        > **「其余细碎项和完整总表已在浏览器里的可视化体检报告中打开，随时可查看明细、筛选或导出 Excel（CSV）。」**
 
@@ -206,22 +210,22 @@ description: 全盘硬盘空间体检、对话式安全清理与优化顾问（�
    - 脚本默认采用 `trash` 模式（macOS 移入 `~/.Trash`、Windows 移入系统回收站，留有撤回余地），并且**必须显式传入 `--yes` / `-Yes`** 才会真正执行（不传则自动为预览模式）。
    - 若用户对某些第二部分条目的具体路径还有疑虑，可先运行 `--dry-run` / `-DryRun` 展示精确路径与大小再执行。
    - 仅当用户**明确主动要求「永久彻底删除、不进废纸篓/回收站」**时，才可追加 `--mode permanent` / `-Mode permanent`。
-   - 脚本硬编码拦截系统目录、用户主目录、文稿/照片/桌面/下载根目录以及微信/QQ/钉钉/飞书根目录；清理下载/桌面中的**具体单文件**请用 `--paths` / `-Paths` 传入精确文件路径；清理重复文件组可直接用 `safe_clean.py --ids "dup_1,dup_2"`（自动保留最新一份、仅移走多余副本），或用 `--paths` / `-Paths` 指定多余副本路径。
+   - 脚本硬编码拦截系统目录、用户主目录、文稿/照片/桌面/下载根目录以及微信/QQ/钉钉/飞书根目录；`safe_clean.py` 与 `safe_clean_win.ps1` **原生支持直接传入预聚合分组 ID**（`group_old_installers`、`group_old_archives`、`group_all_dups`、`group_all_orphans`），展开后的每一条路径都会经过相同的硬拦截红线校验并默认移入废纸篓/回收站；如需清理某个特定单文件或指定重复副本，同样支持用单个条目 `--ids` / `-Ids` 或精确路径 `--paths` / `-Paths`。
 3. **执行内置安全清理命令**：
 
    - **macOS / Linux**：
      ```bash
-     # 1) 执行用户确认的「第一部分：无损清理项」（默认移入废纸篓，安全可撤回）
+     # 1) 执行用户确认的「第一部分：一键无损清理包」（默认移入废纸篓，安全可撤回）
      python3 scripts/safe_clean.py \
        --scan-json "/tmp/disk_scan_summary.json" \
        --all-safe --yes
 
-     # 2) 按扫描条目 ID 清理用户确认的第二部分具体条目（如软件残留或指定项目）
+     # 2) 按预聚合分组 ID 或单条目 ID 清理用户确认的第二部分项（如旧安装包、全部多余重复副本、软件残留）
      python3 scripts/safe_clean.py \
        --scan-json "/tmp/disk_scan_summary.json" \
-       --ids "id1,id2" --yes
+       --ids "group_old_installers,group_all_dups" --yes
 
-     # 3) 按精确文件路径清理用户确认的单文件/重复副本（如多余副本、旧安装包）
+     # 3) 按精确文件路径清理用户确认的单文件/指定副本
      python3 scripts/safe_clean.py \
        --scan-json "/tmp/disk_scan_summary.json" \
        --paths "/abs/path/copy2.dmg,/abs/path/old_installer.pkg" --yes
@@ -232,12 +236,12 @@ description: 全盘硬盘空间体检、对话式安全清理与优化顾问（�
      ```powershell
      # 方式 A：已安装 Python
      python scripts\safe_clean.py --scan-json "$env:TEMP\disk_scan_summary.json" --all-safe --yes
-     python scripts\safe_clean.py --scan-json "$env:TEMP\disk_scan_summary.json" --ids "id1,id2" --yes
+     python scripts\safe_clean.py --scan-json "$env:TEMP\disk_scan_summary.json" --ids "group_old_installers,group_all_dups" --yes
      python scripts\safe_clean.py --scan-json "$env:TEMP\disk_scan_summary.json" --paths "C:\Users\...\old.exe" --yes
 
      # 方式 B：未安装 Python（Windows 原生零依赖 PowerShell，默认移入回收站）
      powershell -ExecutionPolicy Bypass -File scripts\safe_clean_win.ps1 -ScanJson "$env:TEMP\disk_scan_summary.json" -AllSafe -Yes
-     powershell -ExecutionPolicy Bypass -File scripts\safe_clean_win.ps1 -ScanJson "$env:TEMP\disk_scan_summary.json" -Ids "id1,id2" -Yes
+     powershell -ExecutionPolicy Bypass -File scripts\safe_clean_win.ps1 -ScanJson "$env:TEMP\disk_scan_summary.json" -Ids "group_old_installers,group_all_dups" -Yes
      powershell -ExecutionPolicy Bypass -File scripts\safe_clean_win.ps1 -ScanJson "$env:TEMP\disk_scan_summary.json" -Paths "C:\Users\...\old.exe" -Yes
      ```
      *(预览不删改：去掉 `-Yes` 并加上 `-DryRun`；仅用户明确要求永久删除时加 `-Mode permanent`。)*

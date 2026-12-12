@@ -121,15 +121,30 @@ def _is_reparse_or_symlink(entry: os.DirEntry) -> bool:
     return False
 
 
+def _physical_file_bytes(st: os.stat_result) -> int:
+    if IS_WINDOWS:
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & (0x1000 | 0x40000 | 0x400000):
+            return 0
+        return st.st_size
+    blocks = getattr(st, "st_blocks", None)
+    if blocks is not None:
+        if blocks == 0 and st.st_size > 0:
+            return 0
+        if blocks > 0:
+            return blocks * 512
+    return st.st_size
+
+
 def measure_path_bytes(path: str) -> int:
-    """估算路径占用字节数（不跟随符号链接）。"""
+    """估算路径物理占用字节数（不跟随符号链接，自动忽略云端占位文件）。"""
     if not os.path.exists(path):
         return 0
     try:
         if os.path.islink(path):
             return 0
         if os.path.isfile(path):
-            return os.stat(path).st_size
+            return _physical_file_bytes(os.stat(path))
     except OSError:
         return 0
 
@@ -144,7 +159,7 @@ def measure_path_bytes(path: str) -> int:
                         if _is_reparse_or_symlink(entry):
                             continue
                         if entry.is_file(follow_symlinks=False):
-                            total += entry.stat(follow_symlinks=False).st_size
+                            total += _physical_file_bytes(entry.stat(follow_symlinks=False))
                         elif entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)
                     except OSError:
@@ -603,6 +618,7 @@ def main() -> int:
     master_by_id: Dict[str, Dict[str, Any]] = {}
     dup_by_id: Dict[str, Dict[str, Any]] = {}
     orphan_by_id: Dict[str, Dict[str, Any]] = {}
+    group_by_id: Dict[str, Dict[str, Any]] = {}
 
     if args.scan_json:
         sj_path = Path(args.scan_json).expanduser().resolve()
@@ -629,6 +645,9 @@ def main() -> int:
         for o in scan_data.get("orphan_apps", []):
             if isinstance(o, dict) and o.get("id"):
                 orphan_by_id[str(o["id"])] = o
+        for ag in scan_data.get("action_groups", []):
+            if isinstance(ag, dict) and ag.get("id"):
+                group_by_id[str(ag["id"])] = ag
 
     # 汇总待操作任务列表
     # 每项: {id, name, path, kind, estimated_bytes, action_kind}
@@ -675,7 +694,25 @@ def main() -> int:
             return 1
         req_ids = [x.strip() for x in re.split(r"[,，]+", args.ids) if x.strip()]
         for rid in req_ids:
-            if rid in dup_by_id:
+            if rid in group_by_id:
+                # 预聚合清理分组（如 group_old_installers / group_all_dups / group_all_orphans）
+                # 展开后每一条路径均会逐一经过硬编码安全护栏检查！
+                ag = group_by_id[rid]
+                ag_title = str(ag.get("title", rid))
+                ag_paths = ag.get("paths", [])
+                if isinstance(ag_paths, list):
+                    for idx_p, gpath in enumerate(ag_paths, start=1):
+                        gp_str = str(gpath).strip()
+                        if not gp_str:
+                            continue
+                        _enqueue(
+                            f"{rid}_{idx_p}",
+                            f"{ag_title} · {os.path.basename(gp_str.rstrip(os.sep)) or gp_str}",
+                            gp_str,
+                            "group_item",
+                            0,
+                        )
+            elif rid in dup_by_id:
                 # 重复文件组按 ID 清理时，永远保留 files[0]（最新副本），仅清理其余副本！
                 g = dup_by_id[rid]
                 files = g.get("files", [])

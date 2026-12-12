@@ -1,0 +1,941 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+跨平台（macOS / Windows / Linux）硬盘安全清理执行器
+零第三方依赖（仅 Python 3.9+ 标准库），内置多重不可绕过的系统/个人核心目录硬拦截护栏：
+1. 未显式传入 --yes 时，强制仅执行只读预演（dry-run），绝不触碰磁盘。
+2. 默认 --mode trash：优先移入 macOS 废纸篓 / Windows 回收站 / Linux Trash，保留后悔撤回余地。
+3. 缓存/临时目录仅清空内部子项、保留外层目录结构；系统核心目录、个人文档根、微信/QQ数据根全部硬拦截拒绝。
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import datetime
+import json
+import os
+import platform
+import re
+import shutil
+import sys
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+IS_WINDOWS = platform.system() == "Windows"
+IS_MACOS = platform.system() == "Darwin"
+IS_LINUX = platform.system() == "Linux"
+UNIT_BASE = 1024 if IS_WINDOWS else 1000
+MB_UNIT = UNIT_BASE * UNIT_BASE
+GB_UNIT = UNIT_BASE * UNIT_BASE * UNIT_BASE
+
+OVERLAY_KINDS = {"large_file", "stale", "duplicate"}
+
+# 允许仅清空内部子项的已知缓存/日志/临时目录 ID
+CONTENT_CLEAR_IDS = {
+    "mac_user_caches",
+    "mac_user_logs",
+    "mac_sys_caches",
+    "mac_brew_cache",
+    "mac_pip_cache",
+    "mac_chrome_cache",
+    "mac_edge_cache",
+    "mac_npm_cache",
+    "mac_dot_cache",
+    "mac_xcode_derived",
+    "mac_xcode_sim",
+    "mac_adobe_cache",
+    "win_user_temp",
+    "win_sys_temp",
+    "win_update_dl",
+    "win_chrome_cache",
+    "win_edge_cache",
+    "win_pip_cache",
+    "win_npm_cache",
+    "win_adobe_cache",
+    "linux_cache",
+}
+
+# 聊天软件根目录硬拦截 ID（严禁直接暴力删目录，必须走软件内置存储空间管理）
+CHAT_ROOT_IDS = {
+    "mac_wechat",
+    "mac_qq",
+    "mac_dingtalk",
+    "mac_feishu",
+    "win_wechat_old",
+    "win_wechat_new",
+    "win_qq",
+    "win_dingtalk",
+    "win_feishu",
+}
+
+CHAT_ROOT_BASENAMES = {
+    "com.tencent.xinwechat",
+    "wechat files",
+    "xwechat_files",
+    "com.tencent.qq",
+    "tencent files",
+    "dingtalk",
+    "dingtalkmac",
+    "larkshell",
+    "feishu",
+}
+
+
+def norm_path(p: str) -> str:
+    try:
+        return os.path.normcase(os.path.realpath(p))
+    except Exception:
+        return os.path.normcase(os.path.abspath(p))
+
+
+def norm_abs(p: str) -> str:
+    return os.path.normcase(os.path.abspath(os.path.expanduser(p)))
+
+
+def fmt_size(num_bytes: int, unit_base: int = UNIT_BASE) -> str:
+    b = max(0, int(num_bytes))
+    gb = float(unit_base ** 3)
+    mb = float(unit_base ** 2)
+    if b >= gb:
+        return f"{b / gb:.2f} GB"
+    if b >= mb:
+        return f"{b / mb:.1f} MB"
+    if b >= unit_base:
+        return f"{b / unit_base:.1f} KB"
+    return f"{b} B"
+
+
+def _is_reparse_or_symlink(entry: os.DirEntry) -> bool:
+    try:
+        if entry.is_symlink():
+            return True
+        if IS_WINDOWS:
+            st = entry.stat(follow_symlinks=False)
+            if getattr(st, "st_file_attributes", 0) & 0x0400:
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def measure_path_bytes(path: str) -> int:
+    """估算路径占用字节数（不跟随符号链接）。"""
+    if not os.path.exists(path):
+        return 0
+    try:
+        if os.path.islink(path):
+            return 0
+        if os.path.isfile(path):
+            return os.stat(path).st_size
+    except OSError:
+        return 0
+
+    total = 0
+    stack = [path]
+    while stack:
+        curr = stack.pop()
+        try:
+            with os.scandir(curr) as it:
+                for entry in it:
+                    try:
+                        if _is_reparse_or_symlink(entry):
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+def _build_protected_sets() -> Tuple[Set[str], List[str], Set[str]]:
+    """
+    构建不可绕过的保护路径集合：
+    - exact_blocked: 绝对禁止删除该目录/文件本身
+    - prefix_blocked: 禁止删除其内部任何内容（白名单例外除外）
+    - allowed_windows_subcaches: Windows 下 C:\\Windows 内唯二允许清内部子项的合法缓存目录
+    """
+    home = str(Path.home())
+    exact_blocked: Set[str] = set()
+    prefix_blocked: List[str] = []
+    allowed_subcaches: Set[str] = set()
+
+    def _add_exact(p: str) -> None:
+        if not p:
+            return
+        exact_blocked.add(norm_abs(p))
+        exact_blocked.add(norm_path(p))
+
+    def _add_prefix(p: str) -> None:
+        if not p:
+            return
+        for cand in {norm_abs(p), norm_path(p)}:
+            if cand and cand not in prefix_blocked:
+                prefix_blocked.append(cand)
+
+    if IS_WINDOWS:
+        sys_drive = (os.environ.get("SystemDrive", "C:").rstrip("\\/:").upper() or "C") + ":\\"
+        local_app = os.environ.get("LOCALAPPDATA", os.path.join(home, "AppData", "Local"))
+        roaming_app = os.environ.get("APPDATA", os.path.join(home, "AppData", "Roaming"))
+        prog_data = os.environ.get("ProgramData", os.path.join(sys_drive, "ProgramData"))
+
+        for p in [
+            sys_drive,
+            os.path.join(sys_drive, "Windows"),
+            os.path.join(sys_drive, "Program Files"),
+            os.path.join(sys_drive, "Program Files (x86)"),
+            prog_data,
+            os.path.join(sys_drive, "Users"),
+            os.path.join(sys_drive, "hiberfil.sys"),
+            os.path.join(sys_drive, "pagefile.sys"),
+            os.path.join(sys_drive, "swapfile.sys"),
+            home,
+            os.path.join(home, "Documents"),
+            os.path.join(home, "Pictures"),
+            os.path.join(home, "Videos"),
+            os.path.join(home, "Music"),
+            os.path.join(home, "Desktop"),
+            os.path.join(home, "Downloads"),
+            os.path.join(home, "AppData"),
+            local_app,
+            roaming_app,
+            os.path.join(home, "Documents", "WeChat Files"),
+            os.path.join(home, "Documents", "xwechat_files"),
+            os.path.join(home, "Documents", "Tencent Files"),
+            os.path.join(roaming_app, "DingTalk"),
+            os.path.join(local_app, "LarkShell"),
+        ]:
+            _add_exact(p)
+
+        for p in [
+            os.path.join(sys_drive, "Windows"),
+            os.path.join(sys_drive, "Program Files"),
+            os.path.join(sys_drive, "Program Files (x86)"),
+        ]:
+            _add_prefix(p)
+
+        for ok_p in [
+            os.path.join(sys_drive, "Windows", "Temp"),
+            os.path.join(sys_drive, "Windows", "SoftwareDistribution", "Download"),
+        ]:
+            allowed_subcaches.add(norm_abs(ok_p))
+            allowed_subcaches.add(norm_path(ok_p))
+    else:
+        for p in [
+            "/",
+            "/System",
+            "/Applications",
+            "/Users",
+            "/Volumes",
+            "/Library",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/private",
+            "/var",
+            "/opt",
+            "/dev",
+            "/cores",
+            "/home",
+            home,
+            os.path.join(home, "Library"),
+            os.path.join(home, "Library", "Application Support"),
+            os.path.join(home, "Library", "Containers"),
+            os.path.join(home, "Library", "Group Containers"),
+            os.path.join(home, "Library", "Preferences"),
+            os.path.join(home, "Library", "Keychains"),
+            os.path.join(home, "Library", "Mail"),
+            os.path.join(home, "Library", "Messages"),
+            os.path.join(home, "Library", "Mobile Documents"),
+            os.path.join(home, "Library", "CloudStorage"),
+            os.path.join(home, "Documents"),
+            os.path.join(home, "Pictures"),
+            os.path.join(home, "Movies"),
+            os.path.join(home, "Music"),
+            os.path.join(home, "Videos"),
+            os.path.join(home, "Desktop"),
+            os.path.join(home, "Downloads"),
+            os.path.join(home, "Applications"),
+            os.path.join(home, "Library", "Containers", "com.tencent.xinWeChat"),
+            os.path.join(home, "Library", "Containers", "com.tencent.xinWeChat", "Data", "Library", "Application Support", "com.tencent.xinWeChat"),
+            os.path.join(home, "Library", "Containers", "com.tencent.qq"),
+            os.path.join(home, "Library", "Application Support", "DingTalkMac"),
+            os.path.join(home, "Library", "Application Support", "LarkShell"),
+        ]:
+            _add_exact(p)
+
+        for p in ["/System", "/Applications", "/usr", "/bin", "/sbin", "/etc", "/dev"]:
+            _add_prefix(p)
+
+        if IS_MACOS:
+            for ok_p in ["/Library/Caches"]:
+                allowed_subcaches.add(norm_abs(ok_p))
+                allowed_subcaches.add(norm_path(ok_p))
+
+    return exact_blocked, prefix_blocked, allowed_subcaches
+
+
+EXACT_BLOCKED, PREFIX_BLOCKED, ALLOWED_SUBCACHES = _build_protected_sets()
+
+
+def is_trash_path(path: str, item_id: str = "", item_kind: str = "") -> bool:
+    if item_kind == "trash" or item_id in ("mac_trash", "win_recycle_c", "linux_trash") or item_id.startswith("trash_"):
+        return True
+    na = norm_abs(path)
+    np = norm_path(path)
+    home = str(Path.home())
+    if IS_MACOS:
+        t = norm_abs(os.path.join(home, ".Trash"))
+        if na == t or np == norm_path(t):
+            return True
+        if os.path.basename(na).lower() == ".trashes":
+            return True
+    elif IS_WINDOWS:
+        if os.path.basename(na.rstrip("\\")).lower() == "$recycle.bin":
+            return True
+    else:
+        t = norm_abs(os.path.join(home, ".local", "share", "Trash"))
+        if na == t or np == norm_path(t):
+            return True
+    return False
+
+
+def is_content_clear_dir(path: str, item_id: str = "", item_kind: str = "") -> bool:
+    """判断是否为只清空内部子项、保留外层目录本身的缓存/日志/临时目录。"""
+    if item_id in CONTENT_CLEAR_IDS:
+        return True
+    if item_kind == "cache" and os.path.isdir(path):
+        return True
+    na = norm_abs(path)
+    if na in ALLOWED_SUBCACHES:
+        return True
+    base = os.path.basename(na.rstrip("\\/")).lower()
+    if base in ("caches", "cache", "logs", "temp", "tmp", "npm-cache", "deriveddata") and os.path.isdir(path):
+        return True
+    return False
+
+
+def check_protected_guardrail(
+    path: str,
+    item_id: str = "",
+    protected_paths_from_scan: Optional[Set[str]] = None,
+    protected_ids_from_scan: Optional[Set[str]] = None,
+) -> Optional[str]:
+    """
+    硬编码安全护栏检查。若命中任何禁止规则，返回明确的中文拦截原因；通过则返回 None。
+    """
+    if not path or not str(path).strip():
+        return "路径为空，已拦截。"
+
+    raw = os.path.expanduser(path.strip())
+    if not os.path.isabs(raw):
+        return f"拒绝处理非绝对路径：{path}"
+
+    na = norm_abs(raw)
+    np = norm_path(raw)
+
+    # 1. 盘符根目录 / 挂载卷根目录硬拦截
+    if IS_WINDOWS:
+        if re.match(r"^[a-zA-Z]:[\\/]*$", raw):
+            return f"严禁删除磁盘根目录：{raw}"
+    else:
+        if na == "/" or np == "/":
+            return "严禁删除系统根目录 /"
+        # 拦截 /Volumes/<卷名> 本身
+        if IS_MACOS:
+            parts = [p for p in na.split("/") if p]
+            if len(parts) == 2 and parts[0] == "volumes":
+                return f"严禁删除外接卷/磁盘根目录：{raw}"
+
+    # 2. 聊天软件根目录硬拦截（提示走软件内存储管理）
+    if item_id in CHAT_ROOT_IDS:
+        return "微信/QQ/钉钉/飞书数据目录严禁脚本直接删除，请打开对应软件「设置 -> 存储空间管理」安全清理缓存。"
+    base_lower = os.path.basename(na.rstrip("\\/")).lower()
+    if base_lower in CHAT_ROOT_BASENAMES and os.path.isdir(raw):
+        return f"检测到聊天软件核心数据目录（{base_lower}），严禁暴力删除！请在软件内使用「存储空间管理」清理缓存。"
+
+    # 3. 扫描报告中标记为 protected 的项
+    if protected_ids_from_scan and item_id and item_id in protected_ids_from_scan:
+        return "该项在扫描报告中标记为「千万别动 (protected)」，护栏已硬拦截。"
+    if protected_paths_from_scan and (na in protected_paths_from_scan or np in protected_paths_from_scan):
+        return "该路径在扫描报告中标记为「千万别动 (protected)」，护栏已硬拦截。"
+
+    # 4. 硬编码精确保护目录（系统目录、主目录、文档/图片/桌面/下载目录根本身等）
+    if na in EXACT_BLOCKED or np in EXACT_BLOCKED:
+        if base_lower in ("downloads", "desktop"):
+            return f"严禁整目录删除「{raw}」根文件夹（如需清理其中特定旧文件，请通过 --paths 指定具体文件路径）。"
+        return f"命中系统/个人核心保护护栏，严禁删除：{raw}"
+
+    # 5. 硬编码系统前缀保护（放行极少数允许清内部子项的合法系统缓存）
+    if na not in ALLOWED_SUBCACHES and np not in ALLOWED_SUBCACHES:
+        for pref in PREFIX_BLOCKED:
+            p_clean = pref.rstrip("\\/")
+            if na == p_clean or np == p_clean or na.startswith(p_clean + os.sep) or np.startswith(p_clean + os.sep):
+                return f"命中系统核心目录保护前缀（{pref}），严禁触碰：{raw}"
+
+    return None
+
+
+def _win_send_to_recycle_bin(path: str) -> Tuple[bool, str]:
+    """Windows 通过 Shell32 SHFileOperationW (FOF_ALLOWUNDO) 安全移入回收站。"""
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", ctypes.c_void_p),
+            ("wFunc", ctypes.c_uint),
+            ("pFrom", ctypes.c_wchar_p),
+            ("pTo", ctypes.c_wchar_p),
+            ("fFlags", ctypes.c_uint16),
+            ("fAnyOperationsAborted", ctypes.c_int),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", ctypes.c_wchar_p),
+        ]
+
+    FO_DELETE = 3
+    FOF_SILENT = 0x0004
+    FOF_NOCONFIRMATION = 0x0010
+    FOF_ALLOWUNDO = 0x0040
+    FOF_NOERRORUI = 0x0400
+
+    abs_p = os.path.abspath(path)
+    op = SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = FO_DELETE
+    op.pFrom = abs_p + "\0\0"
+    op.pTo = None
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    op.fAnyOperationsAborted = 0
+    op.hNameMappings = None
+    op.lpszProgressTitle = None
+
+    try:
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        if res == 0 and not op.fAnyOperationsAborted:
+            return True, "已移入 Windows 回收站"
+        return False, f"SHFileOperationW 返回错误码 {res}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _win_empty_recycle_bin(drive_root: Optional[str] = None) -> Tuple[bool, str]:
+    SHERB_NOCONFIRMATION = 0x00000001
+    SHERB_NOPROGRESSUI = 0x00000002
+    SHERB_NOSOUND = 0x00000004
+    try:
+        res = ctypes.windll.shell32.SHEmptyRecycleBinW(
+            None,
+            drive_root,
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        )
+        # 0 = S_OK, -2147418113 (0x8000FFFF) 常表示回收站本就为空
+        if res in (0, -2147418113):
+            return True, "已清空 Windows 回收站"
+        return False, f"SHEmptyRecycleBinW 返回错误码 {res}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _unique_dest_path(dest_dir: str, name: str) -> str:
+    base, ext = os.path.splitext(name)
+    cand = os.path.join(dest_dir, name)
+    if not os.path.exists(cand) and not os.path.islink(cand):
+        return cand
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    for idx in range(1, 1000):
+        suffix = f" ({ts})" if idx == 1 else f" ({ts}_{idx})"
+        cand = os.path.join(dest_dir, f"{base}{suffix}{ext}")
+        if not os.path.exists(cand) and not os.path.islink(cand):
+            return cand
+    return os.path.join(dest_dir, f"{base}_{os.getpid()}{ext}")
+
+
+def _move_to_trash(path: str) -> Tuple[bool, str, str]:
+    """
+    安全移入系统废纸篓/回收站，返回 (是否成功, 目标路径或说明, 错误信息)。
+    """
+    if IS_WINDOWS:
+        ok, msg = _win_send_to_recycle_bin(path)
+        return ok, "Windows 回收站" if ok else "", "" if ok else msg
+
+    home = str(Path.home())
+    if IS_MACOS:
+        trash_dir = os.path.join(home, ".Trash")
+        os.makedirs(trash_dir, exist_ok=True)
+        dest = _unique_dest_path(trash_dir, os.path.basename(path.rstrip("/")))
+        try:
+            shutil.move(path, dest)
+            return True, dest, ""
+        except Exception as exc:
+            return False, "", str(exc)
+    else:
+        # Linux FreeDesktop Trash 规范
+        trash_files = os.path.join(home, ".local", "share", "Trash", "files")
+        trash_info = os.path.join(home, ".local", "share", "Trash", "info")
+        os.makedirs(trash_files, exist_ok=True)
+        os.makedirs(trash_info, exist_ok=True)
+        dest = _unique_dest_path(trash_files, os.path.basename(path.rstrip("/")))
+        dest_name = os.path.basename(dest)
+        try:
+            shutil.move(path, dest)
+            info_path = os.path.join(trash_info, f"{dest_name}.trashinfo")
+            del_date = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+            enc_orig = urllib.parse.quote(os.path.abspath(path), safe="/")
+            with open(info_path, "w", encoding="utf-8") as f:
+                f.write(f"[Trash Info]\nPath={enc_orig}\nDeletionDate={del_date}\n")
+            return True, dest, ""
+        except Exception as exc:
+            return False, "", str(exc)
+
+
+def _delete_permanently(path: str) -> Tuple[bool, str]:
+    try:
+        if os.path.islink(path) or os.path.isfile(path):
+            os.unlink(path)
+        elif os.path.isdir(path):
+            shutil.rmtree(path)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _empty_dir_contents(
+    dir_path: str,
+    mode: str,
+    is_trash_empty: bool = False,
+) -> Tuple[int, int, int, List[Dict[str, str]]]:
+    """
+    清空目录内部子项但保留外层目录本身。
+    返回 (实际释放字节数, 成功清理子项数, 跳过子项数, 跳过明细列表)。
+    """
+    freed = 0
+    ok_cnt = 0
+    skip_cnt = 0
+    skipped_details: List[Dict[str, str]] = []
+
+    if is_trash_empty and IS_WINDOWS:
+        before_sz = measure_path_bytes(dir_path)
+        drv = os.path.splitdrive(dir_path)[0]
+        root = (drv + "\\") if drv else None
+        ok, msg = _win_empty_recycle_bin(root)
+        if ok:
+            return before_sz, 1, 0, []
+        return 0, 0, 1, [{"path": dir_path, "reason": msg}]
+
+    # Linux Trash 特例：清空 files 和 info 两个子目录
+    target_dirs = [dir_path]
+    if is_trash_empty and IS_LINUX:
+        tf = os.path.join(dir_path, "files")
+        ti = os.path.join(dir_path, "info")
+        if os.path.isdir(tf):
+            target_dirs = [d for d in (tf, ti) if os.path.isdir(d)]
+
+    for td in target_dirs:
+        try:
+            entries = list(os.scandir(td))
+        except OSError as exc:
+            skip_cnt += 1
+            skipped_details.append({"path": td, "reason": f"无法访问目录: {exc}"})
+            continue
+
+        for entry in entries:
+            epath = entry.path
+            # 跳过 macOS .DS_Store / 占位隐藏文件在清空缓存时的无关报错
+            if entry.name in (".localized",):
+                continue
+            item_sz = measure_path_bytes(epath)
+            if is_trash_empty or mode == "permanent":
+                ok, err = _delete_permanently(epath)
+            else:
+                ok, _, err = _move_to_trash(epath)
+
+            if ok:
+                freed += item_sz
+                ok_cnt += 1
+            else:
+                skip_cnt += 1
+                if len(skipped_details) < 15:
+                    skipped_details.append({"path": epath, "reason": f"跳过（可能正在使用或权限受限）: {err}"})
+
+    return freed, ok_cnt, skip_cnt, skipped_details
+
+
+def _parse_paths_arg(raw_paths: List[str]) -> List[str]:
+    result: List[str] = []
+    for raw in raw_paths:
+        s = raw.strip()
+        if not s:
+            continue
+        # 若整串本身就是一个已存在的路径（例如路径里含逗号），直接保留不拆分
+        if os.path.exists(os.path.expanduser(s)):
+            result.append(os.path.expanduser(s))
+            continue
+        for part in re.split(r"[,，]+", s):
+            p = part.strip().strip('"').strip("'")
+            if p:
+                result.append(os.path.expanduser(p))
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="安全硬盘清理执行器（默认仅预演；加 --yes 后默认移入废纸篓/回收站）")
+    parser.add_argument("--scan-json", default="", help="scan_disk.py 生成的扫描 JSON 路径")
+    parser.add_argument("--ids", default="", help="逗号分隔的清理项 ID（如 mac_brew_cache,orphan_1）")
+    parser.add_argument("--all-safe", action="store_true", help="选中扫描报告中全部互斥的无损清理项（risk==safe，不含叠加项）")
+    parser.add_argument("--paths", action="append", default=[], help="用户明确批准的绝对路径（逗号分隔或多次传入，适合删除重复文件副本或单个大文件）")
+    parser.add_argument("--mode", choices=["trash", "permanent"], default="trash", help="清理方式：trash=移入废纸篓/回收站（默认，可撤回），permanent=直接永久删除")
+    parser.add_argument("--dry-run", action="store_true", help="只做预演展示，不触碰任何文件")
+    parser.add_argument("--yes", action="store_true", help="显式确认执行清理（不传 --yes 时默认强制进入预演模式）")
+    parser.add_argument("--json-out", default="", help="可选：将执行结果 JSON 保存到文件")
+    args = parser.parse_args()
+
+    # 未显式传 --yes，或显式传了 --dry-run，均强制为只读预演模式！
+    dry_run = bool(args.dry_run or not args.yes)
+
+    scan_data: Optional[Dict[str, Any]] = None
+    protected_paths_from_scan: Set[str] = set()
+    protected_ids_from_scan: Set[str] = set()
+    master_by_id: Dict[str, Dict[str, Any]] = {}
+    dup_by_id: Dict[str, Dict[str, Any]] = {}
+    orphan_by_id: Dict[str, Dict[str, Any]] = {}
+
+    if args.scan_json:
+        sj_path = Path(args.scan_json).expanduser().resolve()
+        if not sj_path.exists():
+            print(f"错误：找不到扫描 JSON 文件: {sj_path}", file=sys.stderr)
+            return 1
+        scan_data = json.loads(sj_path.read_text(encoding="utf-8"))
+        for row in scan_data.get("master_table", []):
+            if not isinstance(row, dict):
+                continue
+            rid = str(row.get("id", ""))
+            if rid:
+                master_by_id[rid] = row
+            if row.get("risk") == "protected":
+                if rid:
+                    protected_ids_from_scan.add(rid)
+                rp = row.get("path")
+                if rp:
+                    protected_paths_from_scan.add(norm_abs(str(rp)))
+                    protected_paths_from_scan.add(norm_path(str(rp)))
+        for g in scan_data.get("duplicate_groups", []):
+            if isinstance(g, dict) and g.get("id"):
+                dup_by_id[str(g["id"])] = g
+        for o in scan_data.get("orphan_apps", []):
+            if isinstance(o, dict) and o.get("id"):
+                orphan_by_id[str(o["id"])] = o
+
+    # 汇总待操作任务列表
+    # 每项: {id, name, path, kind, estimated_bytes, action_kind}
+    tasks: List[Dict[str, Any]] = []
+    seen_task_paths: Set[str] = set()
+    missing_ids: List[str] = []
+
+    def _enqueue(item_id: str, name: str, path: str, kind: str, est_bytes: int) -> None:
+        na = norm_abs(path) if path else ""
+        if na and na in seen_task_paths:
+            return
+        if na:
+            seen_task_paths.add(na)
+        tasks.append({
+            "id": item_id,
+            "name": name,
+            "path": path,
+            "kind": kind,
+            "estimated_bytes": est_bytes,
+        })
+
+    if args.all_safe:
+        if not scan_data:
+            print("错误：使用 --all-safe 必须同时指定 --scan-json <路径>", file=sys.stderr)
+            return 1
+        for row in scan_data.get("master_table", []):
+            if not isinstance(row, dict):
+                continue
+            if row.get("risk") != "safe":
+                continue
+            if row.get("kind") in OVERLAY_KINDS:
+                continue
+            _enqueue(
+                str(row.get("id", "")),
+                str(row.get("name", row.get("path", ""))),
+                str(row.get("path", "")),
+                str(row.get("kind", "cache")),
+                int(row.get("bytes", 0)),
+            )
+
+    if args.ids:
+        if not scan_data:
+            print("错误：使用 --ids 必须同时指定 --scan-json <路径>", file=sys.stderr)
+            return 1
+        req_ids = [x.strip() for x in re.split(r"[,，]+", args.ids) if x.strip()]
+        for rid in req_ids:
+            if rid in dup_by_id:
+                # 重复文件组按 ID 清理时，永远保留 files[0]（最新副本），仅清理其余副本！
+                g = dup_by_id[rid]
+                files = g.get("files", [])
+                if len(files) >= 2:
+                    for idx_c, f in enumerate(files[1:], start=2):
+                        fpath = str(f.get("path", ""))
+                        _enqueue(
+                            f"{rid}_copy{idx_c}",
+                            f"重复副本（已保留最新份 {files[0].get('path', '')}）：{os.path.basename(fpath)}",
+                            fpath,
+                            "duplicate",
+                            int(g.get("size_each", 0)),
+                        )
+            elif rid in master_by_id:
+                row = master_by_id[rid]
+                _enqueue(
+                    rid,
+                    str(row.get("name", row.get("path", ""))),
+                    str(row.get("path", "")),
+                    str(row.get("kind", "caution_dir")),
+                    int(row.get("bytes", 0)),
+                )
+            elif rid in orphan_by_id:
+                o = orphan_by_id[rid]
+                _enqueue(
+                    rid,
+                    f"疑似残留：{o.get('app_name', '')}",
+                    str(o.get("path", "")),
+                    "orphan",
+                    int(o.get("bytes", 0)),
+                )
+            else:
+                missing_ids.append(rid)
+
+    for p in _parse_paths_arg(args.paths):
+        _enqueue(
+            "",
+            os.path.basename(p.rstrip("\\/")) or p,
+            p,
+            "custom_path",
+            0,
+        )
+
+    if not tasks and not missing_ids:
+        print("未指定任何待清理项（请传入 --all-safe、--ids 或 --paths）。", file=sys.stderr)
+        return 1
+
+    cleaned_items: List[Dict[str, Any]] = []
+    skipped_items: List[Dict[str, Any]] = []
+    blocked_items: List[Dict[str, Any]] = []
+    total_freed_bytes = 0
+
+    for mid in missing_ids:
+        skipped_items.append({
+            "id": mid,
+            "path": "",
+            "reason": f"在扫描报告中未找到该 ID：{mid}",
+        })
+
+    for task in tasks:
+        tid = task["id"]
+        tname = task["name"]
+        tpath = task["path"]
+        tkind = task["kind"]
+
+        # 1. 硬编码护栏检查（绝不可绕过）
+        block_reason = check_protected_guardrail(
+            tpath,
+            item_id=tid,
+            protected_paths_from_scan=protected_paths_from_scan,
+            protected_ids_from_scan=protected_ids_from_scan,
+        )
+        if block_reason:
+            blocked_items.append({
+                "id": tid,
+                "name": tname,
+                "path": tpath,
+                "reason": block_reason,
+            })
+            continue
+
+        # 2. 检查路径是否存在
+        if not os.path.exists(tpath) and not os.path.islink(tpath):
+            skipped_items.append({
+                "id": tid,
+                "name": tname,
+                "path": tpath,
+                "reason": "路径不存在（可能已被清理）",
+            })
+            continue
+
+        # 3. 确定执行动作类型（清空废纸篓 / 清空缓存目录内部 / 整体移入废纸篓或删除）
+        is_trash = is_trash_path(tpath, item_id=tid, item_kind=tkind)
+        clear_contents = (not is_trash) and is_content_clear_dir(tpath, item_id=tid, item_kind=tkind)
+        # 预演时优先复用扫描报告字节数实现毫秒级返回；自定义路径或无预估时再实时统计（且已在护栏放行后）
+        if dry_run and task["estimated_bytes"] > 0:
+            real_bytes = task["estimated_bytes"]
+        else:
+            real_bytes = measure_path_bytes(tpath)
+
+        if is_trash:
+            op_label = "清空废纸篓/回收站内部"
+        elif clear_contents:
+            op_label = "清空缓存目录内容（保留外层目录）" + (" -> 移入废纸篓/回收站" if args.mode == "trash" else " -> 永久删除")
+        else:
+            op_label = "移入废纸篓/回收站（可撤回）" if args.mode == "trash" else "永久删除"
+
+        if dry_run:
+            total_freed_bytes += real_bytes
+            cleaned_items.append({
+                "id": tid,
+                "name": tname,
+                "path": tpath,
+                "action": op_label,
+                "freed_bytes": real_bytes,
+                "freed_human": fmt_size(real_bytes),
+                "destination": "预演模式（未改动磁盘）",
+                "skipped_children": 0,
+            })
+            continue
+
+        # 4. 真实执行（仅当 --yes 且未 --dry-run 时运行到这里）
+        if is_trash or clear_contents:
+            freed, ok_cnt, skip_cnt, skip_details = _empty_dir_contents(
+                tpath,
+                mode=args.mode,
+                is_trash_empty=is_trash,
+            )
+            total_freed_bytes += freed
+            if ok_cnt > 0 or (skip_cnt == 0):
+                cleaned_items.append({
+                    "id": tid,
+                    "name": tname,
+                    "path": tpath,
+                    "action": op_label,
+                    "freed_bytes": freed,
+                    "freed_human": fmt_size(freed),
+                    "destination": "已清空" if (is_trash or args.mode == "permanent") else "已移入系统废纸篓/回收站",
+                    "cleaned_children": ok_cnt,
+                    "skipped_children": skip_cnt,
+                })
+            if skip_cnt > 0:
+                skipped_items.append({
+                    "id": tid,
+                    "name": tname,
+                    "path": tpath,
+                    "reason": f"目录内有 {skip_cnt} 个子项被占用或权限不足已安全跳过",
+                    "details": skip_details[:5],
+                })
+        else:
+            if args.mode == "trash":
+                ok, dest, err = _move_to_trash(tpath)
+                if ok:
+                    total_freed_bytes += real_bytes
+                    cleaned_items.append({
+                        "id": tid,
+                        "name": tname,
+                        "path": tpath,
+                        "action": op_label,
+                        "freed_bytes": real_bytes,
+                        "freed_human": fmt_size(real_bytes),
+                        "destination": dest,
+                        "skipped_children": 0,
+                    })
+                else:
+                    skipped_items.append({
+                        "id": tid,
+                        "name": tname,
+                        "path": tpath,
+                        "reason": f"移入废纸篓/回收站失败（可能正在使用或权限受限）: {err}",
+                    })
+            else:
+                ok, err = _delete_permanently(tpath)
+                if ok:
+                    total_freed_bytes += real_bytes
+                    cleaned_items.append({
+                        "id": tid,
+                        "name": tname,
+                        "path": tpath,
+                        "action": op_label,
+                        "freed_bytes": real_bytes,
+                        "freed_human": fmt_size(real_bytes),
+                        "destination": "已永久删除",
+                        "skipped_children": 0,
+                    })
+                else:
+                    skipped_items.append({
+                        "id": tid,
+                        "name": tname,
+                        "path": tpath,
+                        "reason": f"删除失败（可能正在使用或权限受限）: {err}",
+                    })
+
+    # 读取执行后的主盘剩余空间
+    main_mount = (os.environ.get("SystemDrive", "C:").rstrip("\\/:").upper() + ":\\") if IS_WINDOWS else "/"
+    disk_after: Dict[str, Any] = {}
+    try:
+        usage = shutil.disk_usage(main_mount)
+        disk_after = {
+            "mount": main_mount,
+            "total_bytes": usage.total,
+            "used_bytes": usage.used,
+            "free_bytes": usage.free,
+            "free_human": fmt_size(usage.free),
+            "used_percent": round(usage.used / usage.total * 100, 1) if usage.total else 0.0,
+        }
+    except OSError:
+        pass
+
+    result = {
+        "dry_run": dry_run,
+        "mode": args.mode,
+        "requested_count": len(tasks) + len(missing_ids),
+        "cleaned_count": len(cleaned_items),
+        "skipped_count": len(skipped_items),
+        "blocked_count": len(blocked_items),
+        "freed_bytes": total_freed_bytes,
+        "freed_human": fmt_size(total_freed_bytes),
+        "cleaned_items": cleaned_items,
+        "skipped_items": skipped_items,
+        "blocked_items": blocked_items,
+        "disk_after": disk_after,
+    }
+
+    if args.json_out:
+        jo = Path(args.json_out).expanduser().resolve()
+        jo.parent.mkdir(parents=True, exist_ok=True)
+        jo.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 输出清晰的大白话中文摘要 + 结构化 JSON
+    if dry_run:
+        print("=== 安全清理预演结果（Dry-Run，未改动任何文件；加 --yes 才会真实执行）===")
+    else:
+        print(f"=== 安全清理执行完成（模式：{'移入废纸篓/回收站' if args.mode == 'trash' else '永久删除'}）===")
+    print(
+        f"{'预计释放' if dry_run else '本次处理/释放'}: {result['freed_human']} | "
+        f"成功 {result['cleaned_count']} 项 · 跳过 {result['skipped_count']} 项 · 护栏拦截 {result['blocked_count']} 项"
+    )
+    if cleaned_items:
+        for it in cleaned_items:
+            print(f"  [OK] {it['name']} ({it['freed_human']}) -> {it['action']} | {it['path']}")
+    if blocked_items:
+        print("🛡️ 安全护栏已拦截以下高危/受保护项（未做任何改动）：")
+        for b in blocked_items:
+            print(f"  [BLOCKED] {b['path']} -> {b['reason']}")
+    if skipped_items:
+        print("⚠️ 已安全跳过以下项目：")
+        for s in skipped_items:
+            print(f"  [SKIP] {s.get('path') or s.get('id')} -> {s['reason']}")
+    if disk_after:
+        print(
+            f"当前主盘 ({disk_after['mount']})：已用 {disk_after['used_percent']}% · 剩余 {disk_after['free_human']}"
+        )
+    if not dry_run and args.mode == "trash" and cleaned_items:
+        print("💡 提示：移入废纸篓/回收站的文件仍可随时找回；确认一切正常后，清空废纸篓/回收站即可把空间彻底归还给系统。")
+
+    print("=== SAFE_CLEAN_JSON ===")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

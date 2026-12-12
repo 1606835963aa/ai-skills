@@ -1,0 +1,3292 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>硬盘空间体检</title>
+<style>
+  :root {
+    --bg: #F5F5F7;
+    --surface: #FFFFFF;
+    --surface-subtle: #F7F7FA;
+    --surface-hover: #F2F2F7;
+    --surface-inset: #EFEFF4;
+    --border: rgba(15, 23, 42, 0.075);
+    --border-strong: rgba(15, 23, 42, 0.15);
+    --ink: #1D1D1F;
+    --ink-secondary: #6E6E73;
+    --ink-tertiary: #86868B;
+
+    --safe: #059669;
+    --safe-ink: #065F46;
+    --safe-bg: rgba(5, 150, 105, 0.085);
+    --safe-bg-strong: rgba(5, 150, 105, 0.14);
+    --safe-border: rgba(5, 150, 105, 0.22);
+
+    --caution: #D97706;
+    --caution-ink: #92400E;
+    --caution-bg: rgba(217, 119, 6, 0.085);
+    --caution-bg-strong: rgba(217, 119, 6, 0.15);
+    --caution-border: rgba(217, 119, 6, 0.24);
+
+    --protected: #DC2626;
+    --protected-ink: #991B1B;
+    --protected-bg: rgba(220, 38, 38, 0.075);
+    --protected-bg-strong: rgba(220, 38, 38, 0.13);
+    --protected-border: rgba(220, 38, 38, 0.20);
+
+    --accent: #0071E3;
+    --accent-bg: rgba(0, 113, 227, 0.085);
+    --accent-border: rgba(0, 113, 227, 0.22);
+
+    --purple: #6D28D9;
+    --purple-bg: rgba(109, 40, 217, 0.085);
+    --purple-border: rgba(109, 40, 217, 0.20);
+
+    --track: #E8E8ED;
+    --other-dot: #C7C7CC;
+    --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.035), 0 8px 24px rgba(15, 23, 42, 0.045);
+    --shadow-float: 0 14px 40px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
+    --glass-bg: rgba(29, 29, 31, 0.90);
+    --glass-border: rgba(255, 255, 255, 0.14);
+    --glass-ink: #F5F5F7;
+    --glass-muted: #A1A1A6;
+
+    --tm-safe-bg: #E7F6EF;
+    --tm-safe-bd: #B6E3CE;
+    --tm-safe-ink: #065F46;
+    --tm-caution-bg: #FEF4E2;
+    --tm-caution-bd: #F5D49B;
+    --tm-caution-ink: #92400E;
+    --tm-protected-bg: #FDEEEF;
+    --tm-protected-bd: #F4C4C7;
+    --tm-protected-ink: #991B1B;
+    --tm-neutral-bg: #EEF1F6;
+    --tm-neutral-bd: #D5DCE6;
+    --tm-neutral-ink: #334155;
+
+    --radius-xl: 20px;
+    --radius-lg: 14px;
+    --radius-md: 10px;
+    --radius-sm: 8px;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0B0C0F;
+    --surface: #14161B;
+    --surface-subtle: #1B1E25;
+    --surface-hover: #21252E;
+    --surface-inset: #191C23;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --ink: #F5F5F7;
+    --ink-secondary: #A1A1A6;
+    --ink-tertiary: #6E6E73;
+
+    --safe: #34D399;
+    --safe-ink: #A7F3D0;
+    --safe-bg: rgba(52, 211, 153, 0.11);
+    --safe-bg-strong: rgba(52, 211, 153, 0.18);
+    --safe-border: rgba(52, 211, 153, 0.25);
+
+    --caution: #FBBF24;
+    --caution-ink: #FDE68A;
+    --caution-bg: rgba(251, 191, 36, 0.11);
+    --caution-bg-strong: rgba(251, 191, 36, 0.18);
+    --caution-border: rgba(251, 191, 36, 0.26);
+
+    --protected: #F87171;
+    --protected-ink: #FECACA;
+    --protected-bg: rgba(248, 113, 113, 0.11);
+    --protected-bg-strong: rgba(248, 113, 113, 0.18);
+    --protected-border: rgba(248, 113, 113, 0.26);
+
+    --accent: #2997FF;
+    --accent-bg: rgba(41, 151, 255, 0.13);
+    --accent-border: rgba(41, 151, 255, 0.28);
+
+    --purple: #A78BFA;
+    --purple-bg: rgba(167, 139, 250, 0.13);
+    --purple-border: rgba(167, 139, 250, 0.26);
+
+    --track: #252932;
+    --other-dot: #3A3F4B;
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.28);
+    --shadow-float: 0 16px 44px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    --glass-bg: rgba(24, 27, 34, 0.94);
+    --glass-border: rgba(255, 255, 255, 0.14);
+    --glass-ink: #F5F5F7;
+    --glass-muted: #A1A1A6;
+
+    --tm-safe-bg: rgba(16, 185, 129, 0.15);
+    --tm-safe-bd: rgba(52, 211, 153, 0.30);
+    --tm-safe-ink: #A7F3D0;
+    --tm-caution-bg: rgba(245, 158, 11, 0.15);
+    --tm-caution-bd: rgba(251, 191, 36, 0.30);
+    --tm-caution-ink: #FDE68A;
+    --tm-protected-bg: rgba(239, 68, 68, 0.14);
+    --tm-protected-bd: rgba(248, 113, 113, 0.28);
+    --tm-protected-ink: #FECACA;
+    --tm-neutral-bg: rgba(148, 163, 184, 0.13);
+    --tm-neutral-bd: rgba(148, 163, 184, 0.24);
+    --tm-neutral-ink: #E2E8F0;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    min-height: 100vh;
+    padding-bottom: 108px;
+    transition: background-color 0.22s ease, color 0.22s ease;
+  }
+
+  .num { font-variant-numeric: tabular-nums; }
+  .mono {
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  .page {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 26px 24px 32px;
+  }
+
+  /* ── Top Minimal Header ─────────────────────────────── */
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 24px;
+  }
+  .header-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+  .app-mark {
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+    background: linear-gradient(145deg, #0071E3 0%, #4F46E5 100%);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-shadow: 0 6px 16px rgba(0, 113, 227, 0.24);
+  }
+  .title-block { min-width: 0; }
+  .title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .app-title {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.028em;
+    line-height: 1.2;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
+  }
+  .pill-tier {
+    background: var(--accent-bg);
+    color: var(--accent);
+    border: 1px solid var(--accent-border);
+  }
+  .pill-tier.tier-3 {
+    background: var(--purple-bg);
+    color: var(--purple);
+    border-color: var(--purple-border);
+  }
+  .pill-readonly {
+    background: var(--safe-bg);
+    color: var(--safe);
+    border: 1px solid var(--safe-border);
+  }
+  .header-sub {
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    margin-top: 3px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .header-sub .dot-sep {
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: var(--ink-tertiary);
+    display: inline-block;
+  }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.12s ease, box-shadow 0.16s ease;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    white-space: nowrap;
+  }
+  .btn:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+  .btn:active { transform: scale(0.985); }
+  .btn-primary {
+    background: var(--accent);
+    border-color: transparent;
+    color: #fff;
+    box-shadow: 0 4px 12px rgba(0, 113, 227, 0.24);
+  }
+  .btn-primary:hover {
+    background: #0066CC;
+    border-color: transparent;
+    color: #fff;
+  }
+  .btn-safe-soft {
+    background: var(--safe-bg);
+    border-color: var(--safe-border);
+    color: var(--safe);
+    box-shadow: none;
+  }
+  .btn-safe-soft:hover {
+    background: var(--safe-bg-strong);
+    border-color: var(--safe);
+  }
+  .btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--ink-secondary);
+  }
+  .btn-ghost:hover {
+    background: var(--surface-hover);
+    color: var(--ink);
+  }
+  .btn-xs {
+    padding: 5px 9px;
+    font-size: 12px;
+    border-radius: 8px;
+    box-shadow: none;
+  }
+  .icon-btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-secondary);
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    font-family: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+  }
+  .icon-btn:hover {
+    color: var(--ink);
+    border-color: var(--border-strong);
+    background: var(--surface-hover);
+  }
+
+  /* ── Shared Surface Card ────────────────────────────── */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xl);
+    padding: 24px 26px;
+    box-shadow: var(--shadow-card);
+    transition: background-color 0.22s ease, border-color 0.22s ease;
+  }
+  .eyebrow {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--ink-secondary);
+  }
+  .section-title {
+    font-size: 16.5px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .section-sub {
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+
+  /* ── Screen 1: Bento Hero ───────────────────────────── */
+  .bento-hero {
+    display: grid;
+    grid-template-columns: 1.62fr 1fr;
+    gap: 18px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 920px) {
+    .bento-hero { grid-template-columns: 1fr; }
+  }
+
+  .storage-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  .storage-big {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 4px;
+  }
+  .storage-used {
+    font-size: 32px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+  }
+  .storage-total {
+    font-size: 16px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+  }
+  .storage-free-pill {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    padding: 3px 10px;
+    border-radius: 999px;
+    margin-left: 2px;
+  }
+  .health-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+  }
+  .health-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+
+  /* Apple Storage Segmented Bar */
+  .apple-bar-wrap {
+    margin-bottom: 14px;
+  }
+  .apple-bar {
+    height: 18px;
+    border-radius: 999px;
+    background: var(--track);
+    display: flex;
+    overflow: hidden;
+    gap: 2px;
+    padding: 0;
+    position: relative;
+  }
+  .apple-seg {
+    height: 100%;
+    min-width: 4px;
+    cursor: pointer;
+    transition: opacity 0.16s ease, filter 0.16s ease, transform 0.16s ease;
+    position: relative;
+  }
+  .apple-seg:first-child { border-top-left-radius: 999px; border-bottom-left-radius: 999px; }
+  .apple-bar:hover .apple-seg { opacity: 0.72; }
+  .apple-bar .apple-seg:hover { opacity: 1; filter: brightness(1.06); }
+  .apple-seg.is-other {
+    background: var(--other-dot);
+    cursor: default;
+  }
+
+  .cat-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin-top: 13px;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    padding: 3px 7px;
+    margin: -3px -7px;
+    border-radius: 8px;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+  .legend-item:hover {
+    background: var(--surface-hover);
+    color: var(--ink);
+  }
+  .legend-item.active {
+    background: var(--accent-bg);
+    color: var(--accent);
+  }
+  .legend-item.static { cursor: default; }
+  .legend-item.static:hover { background: transparent; color: var(--ink-secondary); }
+  .legend-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .legend-val {
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .legend-item.active .legend-val { color: var(--accent); }
+
+  /* Multi-drive compact strip */
+  .drives-strip {
+    margin-top: 20px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    gap: 10px;
+  }
+  .drive-pill-card {
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 13px;
+    transition: border-color 0.15s ease;
+  }
+  .drive-pill-card.scanned {
+    border-color: var(--border);
+  }
+  .drive-pill-card.unscanned {
+    opacity: 0.68;
+  }
+  .drive-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .drive-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .drive-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .drive-badge.yes {
+    background: var(--safe-bg);
+    color: var(--safe);
+  }
+  .drive-badge.no {
+    background: var(--surface-inset);
+    color: var(--ink-tertiary);
+  }
+  .drive-track {
+    height: 5px;
+    border-radius: 999px;
+    background: var(--track);
+    overflow: hidden;
+    margin-bottom: 6px;
+  }
+  .drive-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 0.5s ease;
+  }
+  .drive-fill.warn { background: var(--caution); }
+  .drive-fill.danger { background: var(--protected); }
+  .drive-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+
+  /* Right Bento Card — Focal Answer */
+  .focal-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 18px;
+  }
+  .focal-top {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .focal-number {
+    font-size: 46px;
+    font-weight: 750;
+    letter-spacing: -0.04em;
+    line-height: 1.08;
+    color: var(--safe);
+    margin-top: 2px;
+  }
+  .focal-caption {
+    font-size: 13px;
+    color: var(--ink-secondary);
+  }
+  .bonus-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    margin-top: 4px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--ink-secondary);
+  }
+  .bonus-pill strong { color: var(--ink); font-weight: 700; }
+
+  .risk-strip {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 9px;
+  }
+  .risk-mini {
+    appearance: none;
+    text-align: left;
+    font-family: inherit;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 11px 11px 10px;
+    cursor: pointer;
+    transition: transform 0.14s ease, border-color 0.16s ease, background-color 0.16s ease;
+  }
+  .risk-mini:hover {
+    transform: translateY(-2px);
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+  .risk-mini.safe:hover { border-color: var(--safe-border); background: var(--safe-bg); }
+  .risk-mini.caution:hover { border-color: var(--caution-border); background: var(--caution-bg); }
+  .risk-mini.protected:hover { border-color: var(--protected-border); background: var(--protected-bg); }
+  .risk-mini-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    margin-bottom: 5px;
+    white-space: nowrap;
+  }
+  .risk-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .risk-dot.safe { background: var(--safe); }
+  .risk-dot.caution { background: var(--caution); }
+  .risk-dot.protected { background: var(--protected); }
+  .risk-mini-val {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    line-height: 1.2;
+  }
+  .risk-mini-cnt {
+    font-size: 11px;
+    color: var(--ink-tertiary);
+    margin-top: 2px;
+  }
+
+  /* Slim Diagnosis Strip */
+  .verdict-strip {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 16px 22px;
+    box-shadow: var(--shadow-card);
+    margin-bottom: 22px;
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+  }
+  .verdict-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: var(--accent-bg);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 700;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .verdict-content { flex: 1; min-width: 0; }
+  .verdict-headline {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    margin-bottom: 7px;
+  }
+  .verdict-bullets {
+    list-style: none;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 6px 22px;
+  }
+  .verdict-bullets li {
+    font-size: 13px;
+    color: var(--ink-secondary);
+    position: relative;
+    padding-left: 14px;
+    line-height: 1.5;
+  }
+  .verdict-bullets li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 8px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    opacity: 0.7;
+  }
+  .verdict-bullets li.has-icon {
+    padding-left: 0;
+  }
+  .verdict-bullets li.has-icon::before {
+    display: none;
+  }
+
+  /* ── Screen 2: Space Map + Top 5 ────────────────────── */
+  .viz-grid {
+    display: grid;
+    grid-template-columns: 1.62fr 1fr;
+    gap: 18px;
+    margin-bottom: 22px;
+  }
+  @media (max-width: 960px) {
+    .viz-grid { grid-template-columns: 1fr; }
+  }
+
+  .card-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .seg-switch {
+    display: inline-flex;
+    background: var(--surface-inset);
+    padding: 3px;
+    border-radius: 9px;
+    gap: 2px;
+  }
+  .seg-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .seg-btn.active {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.10);
+  }
+
+  .breadcrumb-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    min-height: 28px;
+    flex-wrap: wrap;
+  }
+  .crumbs {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+  }
+  .crumb {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 3px 7px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+  .crumb:hover { background: var(--surface-hover); color: var(--ink); }
+  .crumb.current { color: var(--ink); cursor: default; }
+  .crumb.current:hover { background: transparent; }
+  .crumb-sep { color: var(--ink-tertiary); font-size: 12px; }
+
+  #treemap-stage {
+    position: relative;
+    width: 100%;
+    height: 368px;
+    border-radius: 14px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .tm-tile {
+    position: absolute;
+    border-radius: 10px;
+    padding: 9px 11px;
+    overflow: hidden;
+    cursor: pointer;
+    border: 1px solid transparent;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    transition: transform 0.15s ease, box-shadow 0.15s ease, filter 0.15s ease, border-color 0.15s ease;
+    user-select: none;
+  }
+  .tm-tile:hover {
+    z-index: 4;
+    filter: brightness(0.97);
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.11);
+  }
+  [data-theme="dark"] .tm-tile:hover {
+    filter: brightness(1.14);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
+  }
+  .tm-tile.risk-safe {
+    background: var(--tm-safe-bg);
+    border-color: var(--tm-safe-bd);
+    color: var(--tm-safe-ink);
+  }
+  .tm-tile.risk-caution {
+    background: var(--tm-caution-bg);
+    border-color: var(--tm-caution-bd);
+    color: var(--tm-caution-ink);
+  }
+  .tm-tile.risk-protected {
+    background: var(--tm-protected-bg);
+    border-color: var(--tm-protected-bd);
+    color: var(--tm-protected-ink);
+  }
+  .tm-tile.risk-neutral {
+    background: var(--tm-neutral-bg);
+    border-color: var(--tm-neutral-bd);
+    color: var(--tm-neutral-ink);
+  }
+  .tm-tile.compact {
+    padding: 6px 9px;
+  }
+  .tm-tile.compact .tm-name {
+    font-size: 12.5px;
+    line-height: 1.2;
+    -webkit-line-clamp: 1;
+  }
+  .tm-tile.compact .tm-foot {
+    margin-top: 2px;
+  }
+  .tm-tile.compact .tm-size {
+    font-size: 11.5px;
+  }
+  .tm-name {
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.25;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    word-break: break-word;
+  }
+  .tm-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-top: 4px;
+  }
+  .tm-size {
+    font-size: 12px;
+    font-weight: 700;
+    opacity: 0.88;
+    white-space: nowrap;
+  }
+  .tm-drill {
+    font-size: 11px;
+    font-weight: 600;
+    opacity: 0.72;
+    white-space: nowrap;
+  }
+
+  /* Top 5 Offenders */
+  .offender-list {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .offender-row {
+    padding: 11px 13px;
+    border-radius: 13px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.13s ease;
+  }
+  .offender-row:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+    transform: translateY(-1px);
+  }
+  .offender-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 7px;
+  }
+  .offender-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .rank-num {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--ink-secondary);
+    font-size: 11.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .offender-name {
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .offender-size {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .offender-bar-track {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--track);
+    overflow: hidden;
+    margin-bottom: 6px;
+  }
+  .offender-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.5s ease;
+  }
+  .offender-bar-fill.safe { background: var(--safe); }
+  .offender-bar-fill.caution { background: var(--caution); }
+  .offender-bar-fill.protected { background: var(--protected); }
+  .offender-desc {
+    font-size: 12px;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ── Screen 3: Unified Master Table ─────────────────── */
+  .master-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .tab-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    margin-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+    scrollbar-width: none;
+  }
+  .tab-bar::-webkit-scrollbar { display: none; }
+  .tab-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 7px 13px;
+    border-radius: 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+    margin-bottom: 6px;
+  }
+  .tab-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink);
+  }
+  .tab-btn.active {
+    background: var(--ink);
+    color: var(--surface);
+  }
+  [data-theme="dark"] .tab-btn.active {
+    background: #F5F5F7;
+    color: #0B0C0F;
+  }
+  .tab-count {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface-inset);
+    color: var(--ink-secondary);
+  }
+  .tab-btn.active .tab-count {
+    background: rgba(255, 255, 255, 0.20);
+    color: inherit;
+  }
+  [data-theme="dark"] .tab-btn.active .tab-count {
+    background: rgba(0, 0, 0, 0.14);
+  }
+
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .filter-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex-wrap: wrap;
+    flex: 1;
+    min-width: 220px;
+  }
+  .search-box {
+    position: relative;
+    flex: 1;
+    max-width: 340px;
+    min-width: 190px;
+  }
+  .search-icon {
+    position: absolute;
+    left: 11px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--ink-tertiary);
+    pointer-events: none;
+  }
+  .search-input {
+    width: 100%;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--ink);
+    padding: 8px 12px 8px 33px;
+    border-radius: 10px;
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+  .search-input:focus {
+    border-color: var(--accent);
+    background: var(--surface);
+  }
+  .select-ctrl {
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--ink);
+    padding: 8px 28px 8px 11px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    font-weight: 500;
+    font-family: inherit;
+    outline: none;
+    cursor: pointer;
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2386868B' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 9px center;
+  }
+  .select-ctrl:focus { border-color: var(--accent); }
+
+  .active-filter-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--accent-bg);
+    color: var(--accent);
+    border: 1px solid var(--accent-border);
+  }
+  .active-filter-chip button {
+    border: none;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 2px;
+  }
+
+  /* Notion / Linear Table */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+  }
+  table.master-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    text-align: left;
+  }
+  table.master-table thead th {
+    background: var(--surface-subtle);
+    color: var(--ink-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  table.master-table tbody tr.data-row {
+    border-bottom: 1px solid var(--border);
+    transition: background-color 0.14s ease;
+  }
+  table.master-table tbody tr.data-row.has-subs { cursor: pointer; }
+  table.master-table tbody tr.data-row:last-child { border-bottom: none; }
+  table.master-table tbody tr.data-row:hover { background: var(--surface-subtle); }
+  table.master-table tbody tr.data-row.is-checked { background: var(--safe-bg); }
+  table.master-table tbody tr.data-row.flash-highlight {
+    animation: rowFlash 1.7s ease;
+  }
+  @keyframes rowFlash {
+    0% { background: var(--accent-bg); }
+    45% { background: var(--accent-bg); }
+    100% { background: transparent; }
+  }
+  table.master-table td {
+    padding: 13px 12px;
+    vertical-align: top;
+  }
+
+  .col-check { width: 42px; text-align: center; }
+  .col-size { width: 108px; text-align: right; white-space: nowrap; }
+  .col-cat { width: 106px; white-space: nowrap; }
+  .col-risk { width: 98px; white-space: nowrap; }
+  .col-actions { width: 136px; text-align: right; white-space: nowrap; }
+
+  .cb-input {
+    width: 17px;
+    height: 17px;
+    accent-color: var(--safe);
+    cursor: pointer;
+    margin-top: 2px;
+  }
+  .lock-cell {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-tertiary);
+    margin-top: 2px;
+  }
+
+  .item-name-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 3px;
+  }
+  .item-name {
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--ink);
+  }
+  .micro-tag {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1.5px 6px;
+    border-radius: 5px;
+    background: var(--surface-inset);
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+  .micro-tag.stale {
+    background: var(--caution-bg);
+    color: var(--caution);
+  }
+  .micro-tag.orphan {
+    background: var(--purple-bg);
+    color: var(--purple);
+  }
+  .item-path {
+    font-size: 11.5px;
+    color: var(--ink-tertiary);
+    word-break: break-all;
+    max-width: 340px;
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .expand-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 0;
+    margin-top: 4px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .expand-btn:hover { text-decoration: underline; }
+
+  .cat-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 8px;
+    border-radius: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: var(--surface-inset);
+    color: var(--ink-secondary);
+  }
+  .size-main {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .size-sub {
+    font-size: 11px;
+    color: var(--ink-tertiary);
+    margin-top: 2px;
+  }
+  .risk-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 650;
+  }
+  .risk-pill.safe { background: var(--safe-bg); color: var(--safe); }
+  .risk-pill.caution { background: var(--caution-bg); color: var(--caution); }
+  .risk-pill.protected { background: var(--protected-bg); color: var(--protected); }
+
+  .diag-reason {
+    font-size: 12.5px;
+    color: var(--ink);
+    line-height: 1.45;
+  }
+  .diag-tip {
+    font-size: 12px;
+    color: var(--ink-secondary);
+    margin-top: 3px;
+    line-height: 1.42;
+  }
+  .action-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  /* Sub-items drawer row */
+  tr.sub-drawer-row {
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border);
+  }
+  tr.sub-drawer-row td {
+    padding: 0 16px 14px 54px;
+  }
+  .sub-list {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .sub-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 9px 13px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .sub-item:last-child { border-bottom: none; }
+  .sub-left { min-width: 0; flex: 1; }
+  .sub-title { font-weight: 600; color: var(--ink); }
+  .sub-meta {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    margin-top: 2px;
+    word-break: break-all;
+  }
+  .sub-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .sub-bytes {
+    font-weight: 700;
+    color: var(--ink);
+    font-size: 12.5px;
+  }
+
+  /* Duplicate Groups Cards */
+  .dup-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 13px 16px;
+    border-radius: 12px;
+    background: var(--safe-bg);
+    border: 1px solid var(--safe-border);
+    margin-bottom: 14px;
+    font-size: 13px;
+    color: var(--safe-ink);
+  }
+  .dup-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .dup-card {
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--surface);
+    overflow: hidden;
+    transition: border-color 0.16s ease;
+  }
+  .dup-card.is-checked { border-color: var(--safe); }
+  .dup-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 13px 16px;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border);
+  }
+  .dup-head-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .dup-fname {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    word-break: break-all;
+  }
+  .dup-stats {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+  }
+  .dup-save {
+    font-weight: 700;
+    color: var(--safe);
+    background: var(--safe-bg);
+    padding: 3px 9px;
+    border-radius: 999px;
+  }
+  .dup-copies {
+    display: flex;
+    flex-direction: column;
+  }
+  .dup-copy-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .dup-copy-row:last-child { border-bottom: none; }
+  .dup-copy-path {
+    font-size: 12px;
+    color: var(--ink);
+    word-break: break-all;
+  }
+  .dup-copy-sub {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 3px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    flex-wrap: wrap;
+  }
+  .copy-role {
+    font-size: 11px;
+    font-weight: 650;
+    padding: 1.5px 7px;
+    border-radius: 999px;
+  }
+  .copy-role.keep { background: var(--accent-bg); color: var(--accent); }
+  .copy-role.redundant { background: var(--caution-bg); color: var(--caution); }
+
+  /* Optimization Plan Cards */
+  .plan-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 14px;
+  }
+  .plan-card {
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .plan-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .plan-badges { display: flex; align-items: center; gap: 6px; }
+  .prio-pill {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .prio-high { background: var(--protected-bg); color: var(--protected); }
+  .prio-mid { background: var(--caution-bg); color: var(--caution); }
+  .prio-low { background: var(--surface-inset); color: var(--ink-secondary); }
+  .impact-pill {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--safe);
+    background: var(--safe-bg);
+    padding: 3px 9px;
+    border-radius: 999px;
+  }
+  .plan-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: -0.015em;
+  }
+  .plan-desc {
+    font-size: 13px;
+    color: var(--ink-secondary);
+    line-height: 1.52;
+  }
+  .plan-steps {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+  }
+  .plan-steps li {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--ink);
+    line-height: 1.48;
+  }
+  .step-num {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    color: var(--ink-secondary);
+    font-size: 10.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .empty-state {
+    text-align: center;
+    padding: 44px 20px;
+    color: var(--ink-secondary);
+    font-size: 13.5px;
+  }
+
+  /* ── Floating Tooltip (Apple Glass) ─────────────────── */
+  #tooltip {
+    position: fixed;
+    z-index: 1000;
+    pointer-events: none;
+    max-width: 330px;
+    background: var(--glass-bg);
+    color: var(--glass-ink);
+    border: 1px solid var(--glass-border);
+    border-radius: 13px;
+    padding: 11px 14px;
+    box-shadow: var(--shadow-float);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    font-size: 12.5px;
+    opacity: 0;
+    transform: translateY(3px);
+    transition: opacity 0.12s ease, transform 0.12s ease;
+  }
+  #tooltip.show {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .tt-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 4px;
+  }
+  .tt-title { font-weight: 700; font-size: 13px; }
+  .tt-val { font-weight: 700; color: #34D399; white-space: nowrap; }
+  .tt-path {
+    font-size: 11px;
+    color: var(--glass-muted);
+    word-break: break-all;
+    margin-bottom: 5px;
+  }
+  .tt-desc { color: #E5E7EB; line-height: 1.45; }
+  .tt-hint { margin-top: 6px; font-size: 11.5px; color: #60A5FA; font-weight: 600; }
+
+  /* ── Smart Floating Bottom Bar (only when >=1 checked) ─ */
+  .sim-bar {
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translate(-50%, 110px);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 950;
+    width: min(92vw, 760px);
+    background: var(--glass-bg);
+    color: var(--glass-ink);
+    border: 1px solid var(--glass-border);
+    border-radius: 999px;
+    padding: 10px 14px 10px 22px;
+    box-shadow: var(--shadow-float);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+  }
+  .sim-bar.visible {
+    transform: translate(-50%, 0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .sim-text {
+    font-size: 13.5px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .sim-green {
+    color: #34D399;
+    font-weight: 750;
+    font-size: 15px;
+  }
+  .sim-muted { color: var(--glass-muted); font-size: 12.5px; }
+  .sim-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sim-clear {
+    appearance: none;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: transparent;
+    color: #E5E7EB;
+    padding: 7px 13px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+  }
+  .sim-clear:hover { background: rgba(255, 255, 255, 0.10); }
+  .sim-copy {
+    appearance: none;
+    border: none;
+    background: #10B981;
+    color: #fff;
+    padding: 7px 16px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 700;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+  }
+  .sim-copy:hover { background: #059669; }
+
+  /* ── Toast ──────────────────────────────────────────── */
+  #toast {
+    position: fixed;
+    top: 22px;
+    left: 50%;
+    transform: translate(-50%, -18px);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 1100;
+    background: var(--glass-bg);
+    color: var(--glass-ink);
+    border: 1px solid var(--glass-border);
+    padding: 9px 18px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: var(--shadow-float);
+    backdrop-filter: blur(12px);
+    transition: opacity 0.2s ease, transform 0.2s ease;
+  }
+  #toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+
+  /* ── Footer ─────────────────────────────────────────── */
+  .footer-note {
+    text-align: center;
+    font-size: 12px;
+    color: var(--ink-tertiary);
+    margin-top: 26px;
+  }
+
+  @media (max-width: 700px) {
+    .page { padding: 18px 14px 28px; }
+    .card { padding: 18px 18px; border-radius: 16px; }
+    .focal-number { font-size: 38px; }
+    .storage-used { font-size: 26px; }
+    .sim-bar { border-radius: 18px; padding: 12px 14px; }
+    .col-cat { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <!-- Top Minimal Header -->
+  <header class="header">
+    <div class="header-left">
+      <div class="app-mark" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="16" rx="3"></rect>
+          <line x1="3" y1="14" x2="21" y2="14"></line>
+          <circle cx="17.5" cy="17" r="1"></circle>
+          <line x1="7" y1="17" x2="11" y2="17"></line>
+        </svg>
+      </div>
+      <div class="title-block">
+        <div class="title-row">
+          <h1 class="app-title">硬盘空间体检</h1>
+          <span class="pill pill-tier" id="tier-pill">深度扫雷</span>
+          <span class="pill pill-readonly">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            只读体检
+          </span>
+        </div>
+        <div class="header-sub" id="header-sub">正在载入体检数据…</div>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button class="btn" id="btn-export-csv" type="button">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        导出总表 CSV
+      </button>
+      <button class="btn" id="btn-theme" type="button" aria-label="切换深色或浅色外观">
+        <span id="theme-icon"></span>
+        <span id="theme-label">深色</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Screen 1: Bento Hero -->
+  <section class="bento-hero" aria-label="空间核心概览">
+    <!-- Left Bento Card (62%) -->
+    <div class="card">
+      <div class="storage-head">
+        <div>
+          <div class="eyebrow" id="storage-eyebrow">已扫描硬盘空间分布</div>
+          <div class="storage-big">
+            <span class="storage-used num" id="hero-used">—</span>
+            <span class="storage-total num" id="hero-total">/ — 已用</span>
+            <span class="storage-free-pill num" id="hero-free">剩余 —</span>
+          </div>
+        </div>
+        <div class="health-chip" id="health-chip">
+          <span class="health-dot" id="health-dot"></span>
+          <span id="health-text">健康度 —</span>
+        </div>
+      </div>
+
+      <div class="apple-bar-wrap">
+        <div class="apple-bar" id="apple-storage-bar" role="img" aria-label="分类空间占比条"></div>
+        <div class="cat-legend" id="cat-legend"></div>
+      </div>
+
+      <div class="drives-strip" id="drives-strip"></div>
+    </div>
+
+    <!-- Right Bento Card (38%) -->
+    <div class="card focal-card">
+      <div class="focal-top">
+        <div class="eyebrow">预计可立即安全释放</div>
+        <div class="focal-number num" id="focal-safe-bytes">0 GB</div>
+        <div class="focal-caption" id="focal-caption">纯缓存、临时文件与回收站，清理不影响正常使用</div>
+        <div class="bonus-pill" id="bonus-pill" style="display:none;"></div>
+      </div>
+
+      <div class="risk-strip">
+        <button class="risk-mini safe" type="button" data-jump-tab="safe">
+          <div class="risk-mini-head"><span class="risk-dot safe"></span>放心清理</div>
+          <div class="risk-mini-val num" id="stat-safe-val">—</div>
+          <div class="risk-mini-cnt num" id="stat-safe-cnt">0 项</div>
+        </button>
+        <button class="risk-mini caution" type="button" data-jump-tab="caution">
+          <div class="risk-mini-head"><span class="risk-dot caution"></span>确认后清</div>
+          <div class="risk-mini-val num" id="stat-caution-val">—</div>
+          <div class="risk-mini-cnt num" id="stat-caution-cnt">0 项</div>
+        </button>
+        <button class="risk-mini protected" type="button" data-jump-tab="protected">
+          <div class="risk-mini-head"><span class="risk-dot protected"></span>系统保护</div>
+          <div class="risk-mini-val num" id="stat-protected-val">—</div>
+          <div class="risk-mini-cnt num" id="stat-protected-cnt">0 项</div>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slim AI Diagnosis Strip -->
+  <section class="verdict-strip" id="verdict-strip" aria-label="诊断结论">
+    <span class="verdict-badge">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>
+      体检结论
+    </span>
+    <div class="verdict-content">
+      <div class="verdict-headline" id="verdict-headline">—</div>
+      <ul class="verdict-bullets" id="verdict-bullets"></ul>
+    </div>
+  </section>
+
+  <!-- Screen 2: Space Map + Top 5 Offenders -->
+  <section class="viz-grid" aria-label="空间地图与占用大户">
+    <div class="card">
+      <div class="card-head-row">
+        <div>
+          <h2 class="section-title">空间分布地图</h2>
+          <div class="section-sub">面积越大代表占用越高，点击含子目录的色块可下钻查看</div>
+        </div>
+        <div class="seg-switch" role="tablist" aria-label="色块着色方式">
+          <button class="seg-btn active" type="button" data-tm-mode="risk">按安全等级</button>
+          <button class="seg-btn" type="button" data-tm-mode="category">按文件分类</button>
+        </div>
+      </div>
+
+      <div class="breadcrumb-bar">
+        <div class="crumbs" id="tm-crumbs"></div>
+        <button class="btn btn-xs" id="btn-tm-up" type="button" style="display:none;">← 返回上一级</button>
+      </div>
+
+      <div id="treemap-stage"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head-row">
+        <div>
+          <h2 class="section-title">空间占用 Top 5</h2>
+          <div class="section-sub">点击任意大户快速定位到下方总表</div>
+        </div>
+      </div>
+      <div class="offender-list" id="offender-list"></div>
+    </div>
+  </section>
+
+  <!-- Screen 3: Unified Master Table -->
+  <section class="card" id="master-section" aria-label="全盘清理总表">
+    <div class="master-head">
+      <div>
+        <h2 class="section-title">全盘清理总表</h2>
+        <div class="section-sub" id="master-subtitle">勾选你想处理的项目，底部将自动计算释放后剩余空间并生成清理清单</div>
+      </div>
+      <button class="btn btn-safe-soft" id="btn-select-safe" type="button">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+        <span id="btn-select-safe-label">一键勾选放心清理</span>
+      </button>
+    </div>
+
+    <div class="tab-bar" id="tab-bar" role="tablist"></div>
+
+    <div class="filter-bar" id="filter-bar">
+      <div class="filter-left">
+        <div class="search-box">
+          <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input class="search-input" id="search-input" type="search" placeholder="搜索项目名称、路径、分类或建议…" />
+        </div>
+        <select class="select-ctrl" id="drive-filter" style="display:none;" aria-label="按磁盘筛选"></select>
+        <select class="select-ctrl" id="sort-select" aria-label="排序方式">
+          <option value="bytes">按体积从大到小</option>
+          <option value="risk">按安全程度</option>
+          <option value="stale">按闲置天数</option>
+        </select>
+        <span class="active-filter-chip" id="cat-filter-chip" style="display:none;">
+          <span id="cat-filter-label"></span>
+          <button type="button" id="btn-clear-cat" aria-label="清除分类筛选">×</button>
+        </span>
+      </div>
+    </div>
+
+    <div id="master-content"></div>
+  </section>
+
+  <p class="footer-note">本报告由本地只读扫描离线生成，未修改、移动或删除电脑中的任何文件。</p>
+</div>
+
+<!-- Glass Tooltip -->
+<div id="tooltip" role="tooltip"></div>
+
+<!-- Smart Floating Bottom Bar (hidden unless >= 1 checked) -->
+<div class="sim-bar" id="sim-bar" aria-live="polite">
+  <div class="sim-text">
+    <span>已选 <strong class="num" id="sim-count">0</strong> 项</span>
+    <span class="sim-muted">·</span>
+    <span>预计释放 <span class="sim-green num" id="sim-reclaim">0 GB</span></span>
+    <span class="sim-muted">→ 释放后剩余 <strong class="num" id="sim-after">—</strong></span>
+  </div>
+  <div class="sim-actions">
+    <button class="sim-clear" id="btn-sim-clear" type="button">清空</button>
+    <button class="sim-copy" id="btn-sim-copy" type="button">复制清理计划</button>
+  </div>
+</div>
+
+<!-- Toast -->
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const REPORT_DATA = __DISK_REPORT_DATA__;
+
+(function () {
+  "use strict";
+
+  const DATA = (typeof REPORT_DATA === "object" && REPORT_DATA !== null) ? REPORT_DATA : {};
+  const META = DATA.meta || {};
+  const DISKS = Array.isArray(DATA.disks) ? DATA.disks : [];
+  const SUMMARY = DATA.summary || {};
+  const VERDICT = DATA.ai_verdict || {};
+  const CATEGORIES = Array.isArray(DATA.categories) ? DATA.categories : [];
+  const TREEMAP_ROOT = (DATA.treemap && typeof DATA.treemap === "object") ? DATA.treemap : { name: "全部已扫描", bytes: 0, children: [] };
+  const TOP_OFFENDERS = Array.isArray(DATA.top_offenders) ? DATA.top_offenders : [];
+  const RAW_MASTER = Array.isArray(DATA.master_table) ? DATA.master_table : [];
+  const ORPHAN_APPS = Array.isArray(DATA.orphan_apps) ? DATA.orphan_apps : [];
+  const DUP_GROUPS = Array.isArray(DATA.duplicate_groups) ? DATA.duplicate_groups : [];
+  const OPT_PLAN = Array.isArray(DATA.optimization_plan) ? DATA.optimization_plan : [];
+
+  const UNIT_BASE = Number(META.unit_base) === 1024 ? 1024 : 1000;
+
+  /* Normalize Master Table + orphan fallback (no double counting) */
+  const MASTER_ROWS = RAW_MASTER.map((row, idx) => ({
+    id: row.id || ("row_" + idx),
+    name: row.name || "未命名项目",
+    path: row.path || "",
+    drive: row.drive || "",
+    bytes: Number(row.bytes) || 0,
+    file_count: Number(row.file_count) || 0,
+    category: row.category || "other",
+    category_name: row.category_name || "其他",
+    kind: row.kind || "caution_dir",
+    kind_label: row.kind_label || "",
+    risk: (row.risk === "safe" || row.risk === "caution" || row.risk === "protected") ? row.risk : "caution",
+    risk_label: row.risk_label || (row.risk === "safe" ? "放心清理" : row.risk === "protected" ? "系统保护" : "确认后清"),
+    reason: row.reason || "",
+    action_tip: row.action_tip || "",
+    days_old: (row.days_old === 0 || Number(row.days_old) > 0) ? Number(row.days_old) : null,
+    open_cmd: row.open_cmd || "",
+    sub_items: Array.isArray(row.sub_items) ? row.sub_items : []
+  }));
+
+  const existingIds = new Set(MASTER_ROWS.map(r => r.id));
+  const existingPaths = new Set(MASTER_ROWS.map(r => (r.path || "").toLowerCase()).filter(Boolean));
+
+  const EXTRA_ORPHAN_ROWS = ORPHAN_APPS
+    .filter(o => !existingIds.has(o.id) && !(o.path && existingPaths.has(o.path.toLowerCase())))
+    .map((o, idx) => ({
+      id: o.id || ("orphan_extra_" + idx),
+      name: o.app_name || "未知软件残留",
+      path: o.path || "",
+      drive: o.drive || "",
+      bytes: Number(o.bytes) || 0,
+      file_count: 0,
+      category: "orphan",
+      category_name: "软件残留",
+      kind: "orphan",
+      kind_label: "卸载残留",
+      risk: "caution",
+      risk_label: "确认后清",
+      reason: o.reason || "疑似已卸载软件遗留的数据或缓存目录",
+      action_tip: o.action_tip || "确认电脑中已不再使用该软件后，可手动移入回收站",
+      days_old: null,
+      open_cmd: o.open_cmd || "",
+      sub_items: []
+    }));
+
+  const ALL_ORPHAN_ROWS = MASTER_ROWS.filter(r => r.kind === "orphan").concat(EXTRA_ORPHAN_ROWS);
+
+  /* Selectable Registry (unified across Master Table + Orphan + Duplicate Groups) */
+  const SELECTABLE_MAP = new Map();
+  MASTER_ROWS.forEach(r => {
+    if (r.risk !== "protected") SELECTABLE_MAP.set(r.id, r);
+  });
+  EXTRA_ORPHAN_ROWS.forEach(r => SELECTABLE_MAP.set(r.id, r));
+  DUP_GROUPS.forEach((g, idx) => {
+    const gid = g.id || ("dup_" + idx);
+    if (!SELECTABLE_MAP.has(gid)) {
+      const files = Array.isArray(g.files) ? g.files : [];
+      SELECTABLE_MAP.set(gid, {
+        id: gid,
+        name: "重复文件：" + (g.file_name || "未命名"),
+        path: files.map(f => f.path).filter(Boolean).join(" | "),
+        drive: files[0] ? (files[0].drive || "") : "",
+        bytes: Number(g.reclaimable_bytes) || 0,
+        risk: "caution",
+        risk_label: "确认后清",
+        kind: "duplicate",
+        reason: "共 " + (g.copies || files.length) + " 份完全一致的副本，保留 1 份即可释放重复占用",
+        action_tip: "建议保留最新一份，将其余副本移入回收站",
+        open_cmd: files[0] ? (files[0].open_cmd || "") : ""
+      });
+    }
+  });
+
+  /* Copy payload registry to avoid inline JS escaping bugs on Windows backslashes */
+  const COPY_REGISTRY = new Map();
+  let copySeq = 0;
+  function registerCopy(text, label) {
+    const key = "cp_" + (++copySeq);
+    COPY_REGISTRY.set(key, { text: String(text || ""), label: label || "内容" });
+    return key;
+  }
+
+  /* Category Color Map */
+  const CAT_COLOR_MAP = new Map();
+  const FALLBACK_COLORS = ["#0071E3", "#10B981", "#F59E0B", "#8B5CF6", "#EC4899", "#06B6D4", "#6366F1", "#64748B"];
+  CATEGORIES.forEach((c, i) => {
+    CAT_COLOR_MAP.set(c.id, c.color || FALLBACK_COLORS[i % FALLBACK_COLORS.length]);
+  });
+
+  /* State */
+  const state = {
+    theme: "light",
+    tmMode: "risk",
+    tmStack: [TREEMAP_ROOT],
+    activeTab: "all",
+    search: "",
+    driveFilter: "ALL",
+    sortBy: "bytes",
+    catFilter: null,
+    expandedIds: new Set(),
+    selectedIds: new Set()
+  };
+
+  /* Helpers */
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function formatBytes(bytes, decimals) {
+    const val = Number(bytes) || 0;
+    if (val <= 0) return "0 MB";
+    const k = UNIT_BASE;
+    const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(val) / Math.log(k)));
+    const num = val / Math.pow(k, i);
+    const d = decimals != null ? decimals : (i >= 3 ? (num >= 100 ? 1 : 2) : (i === 2 ? (num >= 100 ? 0 : 1) : 0));
+    return num.toFixed(d) + " " + units[i];
+  }
+
+  function formatCount(n) {
+    return (Number(n) || 0).toLocaleString("zh-CN");
+  }
+
+  function formatPct(part, whole) {
+    if (!whole || whole <= 0) return "0%";
+    const p = (part / whole) * 100;
+    return p < 0.1 && p > 0 ? "<0.1%" : p.toFixed(1) + "%";
+  }
+
+  function hexToRgba(hex, alpha) {
+    if (!hex || typeof hex !== "string" || !hex.startsWith("#")) return "rgba(100, 116, 139, " + alpha + ")";
+    let h = hex.slice(1);
+    if (h.length === 3) h = h.split("").map(c => c + c).join("");
+    if (h.length !== 6) return "rgba(100, 116, 139, " + alpha + ")";
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+  }
+
+  function copyText(text, okMsg) {
+    const str = String(text || "");
+    if (!str) return;
+    const done = () => showToast(okMsg || "已复制到剪贴板");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(str).then(done).catch(() => fallbackCopy(str, done));
+    } else {
+      fallbackCopy(str, done);
+    }
+  }
+
+  function fallbackCopy(str, cb) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = str;
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      cb();
+    } catch (_) {
+      showToast("复制失败，请手动选中复制");
+    }
+  }
+
+  /* Theme */
+  const SUN_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
+  const MOON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+
+  function applyTheme(theme) {
+    state.theme = theme === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", state.theme);
+    const iconEl = document.getElementById("theme-icon");
+    const lblEl = document.getElementById("theme-label");
+    if (iconEl) iconEl.innerHTML = state.theme === "dark" ? SUN_SVG : MOON_SVG;
+    if (lblEl) lblEl.textContent = state.theme === "dark" ? "浅色" : "深色";
+    try { localStorage.setItem("disk_cleaner_theme_v2", state.theme); } catch (_) {}
+    renderTreemap();
+  }
+
+  /* Scanned Disks Aggregate */
+  function getScannedDisks() {
+    const sc = DISKS.filter(d => d.scanned);
+    return sc.length > 0 ? sc : DISKS;
+  }
+
+  function getDiskTotals() {
+    const list = getScannedDisks();
+    let total = 0, used = 0, free = 0;
+    list.forEach(d => {
+      total += Number(d.total_bytes) || 0;
+      used += Number(d.used_bytes) || 0;
+      free += Number(d.free_bytes) || 0;
+    });
+    if (total === 0 && SUMMARY.scanned_bytes) {
+      used = Number(SUMMARY.scanned_bytes) || 0;
+      total = used;
+    }
+    return { total, used, free, list };
+  }
+
+  /* ── Render Header ──────────────────────────────────── */
+  function renderHeader() {
+    const tier = Number(META.tier) || 2;
+    const tierNames = { 1: "第 1 档 · 轻量快清", 2: "第 2 档 · 深度扫雷", 3: "第 3 档 · 终极全盘优化" };
+    const tierPill = document.getElementById("tier-pill");
+    if (tierPill) {
+      tierPill.textContent = META.tier_name || tierNames[tier] || tierNames[2];
+      tierPill.className = "pill pill-tier" + (tier === 3 ? " tier-3" : "");
+    }
+
+    const drivesText = Array.isArray(META.drives_scanned) && META.drives_scanned.length > 0
+      ? META.drives_scanned.join(" · ")
+      : (META.scan_scope || getScannedDisks().map(d => d.label || d.mount).join(" · ") || "本机磁盘");
+
+    const parts = [];
+    parts.push("已扫描 " + esc(drivesText));
+    if (META.scan_time) parts.push(esc(META.scan_time));
+    if (META.elapsed_seconds != null) parts.push("耗时 " + Number(META.elapsed_seconds).toFixed(1) + "s");
+    if (META.total_files_scanned) parts.push("覆盖 " + formatCount(META.total_files_scanned) + " 个文件");
+    if (META.timed_out) parts.push('<span style="color:var(--caution);font-weight:600;">部分深层目录已超时跳过</span>');
+
+    const sub = document.getElementById("header-sub");
+    if (sub) sub.innerHTML = parts.join(' <span class="dot-sep"></span> ');
+  }
+
+  /* ── Render Screen 1: Bento Hero ────────────────────── */
+  function renderHero() {
+    const { total, used, free, list } = getDiskTotals();
+    const usedPct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+
+    document.getElementById("storage-eyebrow").textContent =
+      list.length > 1 ? ("已扫描 " + list.length + " 块磁盘合计") : ((list[0] && (list[0].label || list[0].mount)) || "主磁盘空间概览");
+    document.getElementById("hero-used").textContent = formatBytes(used, 1);
+    document.getElementById("hero-total").textContent = "/ " + formatBytes(total, 1) + " 已用";
+    document.getElementById("hero-free").textContent = "剩余 " + formatBytes(free, 1);
+
+    /* Health Chip */
+    const score = SUMMARY.health_score != null ? Number(SUMMARY.health_score) : Math.max(0, Math.round(100 - usedPct));
+    const level = SUMMARY.health_level || (score >= 80 ? "健康" : score >= 60 ? "良好" : score >= 40 ? "偏紧" : "告急");
+    const hColor = score >= 75 ? "var(--safe)" : score >= 50 ? "var(--caution)" : "var(--protected)";
+    document.getElementById("health-dot").style.background = hColor;
+    document.getElementById("health-text").innerHTML = '空间状态 <strong class="num" style="color:' + hColor + ';margin-left:2px;">' + esc(level) + " · " + score + "分</strong>";
+
+    /* Apple Segmented Storage Bar */
+    renderAppleStorageBar(total, used);
+
+    /* Compact Multi-drive Strip */
+    const strip = document.getElementById("drives-strip");
+    if (DISKS.length > 0) {
+      strip.innerHTML = DISKS.map(d => {
+        const pct = Number(d.used_percent) || (d.total_bytes ? (d.used_bytes / d.total_bytes) * 100 : 0);
+        const fillCls = pct >= 90 ? "danger" : pct >= 80 ? "warn" : "";
+        const label = d.label && d.label !== d.mount ? (d.label + " (" + d.mount + ")") : (d.mount || d.label || "磁盘");
+        const scanned = d.scanned !== false;
+        return (
+          '<div class="drive-pill-card ' + (scanned ? "scanned" : "unscanned") + '">' +
+            '<div class="drive-top">' +
+              '<span class="drive-name" title="' + esc(label) + '">' + esc(label) + "</span>" +
+              '<span class="drive-badge ' + (scanned ? "yes" : "no") + '">' + (scanned ? "已扫描" : "未扫描") + "</span>" +
+            "</div>" +
+            '<div class="drive-track"><div class="drive-fill ' + fillCls + '" style="width:' + Math.min(100, Math.max(2, pct)).toFixed(1) + '%"></div></div>' +
+            '<div class="drive-meta num">' +
+              "<span>" + formatBytes(d.used_bytes, 1) + " / " + formatBytes(d.total_bytes, 1) + "</span>" +
+              "<span>剩 " + formatBytes(d.free_bytes, 1) + "</span>" +
+            "</div>" +
+          "</div>"
+        );
+      }).join("");
+    } else {
+      strip.style.display = "none";
+    }
+
+    /* Right Focal Card */
+    const safeBytes = Number(SUMMARY.safe_cleanable_bytes) || 0;
+    const cautionBytes = Number(SUMMARY.caution_cleanable_bytes) || 0;
+    const protectedBytes = Number(SUMMARY.protected_bytes) || 0;
+    const safeCount = SUMMARY.safe_count != null ? Number(SUMMARY.safe_count) : MASTER_ROWS.filter(r => r.risk === "safe").length;
+    const cautionCount = SUMMARY.caution_count != null ? Number(SUMMARY.caution_count) : MASTER_ROWS.filter(r => r.risk === "caution").length;
+    const protectedCount = SUMMARY.protected_count != null ? Number(SUMMARY.protected_count) : MASTER_ROWS.filter(r => r.risk === "protected").length;
+
+    document.getElementById("focal-safe-bytes").textContent = formatBytes(safeBytes);
+    document.getElementById("focal-caption").textContent =
+      safeBytes > 0
+        ? "均为缓存、临时文件或回收站，清理不影响个人资料"
+        : (cautionBytes > 0 ? "常规缓存较少，可重点排查下方“确认后清”项" : "当前空间非常干净，暂无明显可清理缓存");
+
+    const bonusParts = [];
+    const dupBytes = Number(SUMMARY.duplicate_reclaimable_bytes) || 0;
+    const orphanBytes = Number(SUMMARY.orphan_bytes) || 0;
+    const staleBytes = Number(SUMMARY.stale_bytes) || 0;
+    if (dupBytes > 0) bonusParts.push("<strong>" + formatBytes(dupBytes) + "</strong> 重复文件");
+    if (orphanBytes > 0) bonusParts.push("<strong>" + formatBytes(orphanBytes) + "</strong> 软件残留");
+    if (staleBytes > 0 && bonusParts.length < 2) bonusParts.push("<strong>" + formatBytes(staleBytes) + "</strong> 吃灰堆积");
+
+    const bonusEl = document.getElementById("bonus-pill");
+    if (bonusParts.length > 0) {
+      bonusEl.innerHTML = "另含 " + bonusParts.join(" · ");
+      bonusEl.style.display = "inline-flex";
+    } else {
+      bonusEl.style.display = "none";
+    }
+
+    document.getElementById("stat-safe-val").textContent = formatBytes(safeBytes, 1);
+    document.getElementById("stat-safe-cnt").textContent = safeCount + " 项";
+    document.getElementById("stat-caution-val").textContent = formatBytes(cautionBytes, 1);
+    document.getElementById("stat-caution-cnt").textContent = cautionCount + " 项";
+    document.getElementById("stat-protected-val").textContent = formatBytes(protectedBytes, 1);
+    document.getElementById("stat-protected-cnt").textContent = protectedCount + " 项";
+
+    /* Verdict Strip */
+    const headline = VERDICT.headline || (safeBytes > 0 ? ("本次体检共发现 " + formatBytes(safeBytes) + " 可安全释放的垃圾与缓存") : "已完成硬盘体检，请按分类查看空间占用明细");
+    const bullets = Array.isArray(VERDICT.bullets) ? VERDICT.bullets.filter(Boolean) : [];
+    document.getElementById("verdict-headline").textContent = headline;
+    const ul = document.getElementById("verdict-bullets");
+    if (bullets.length > 0) {
+      const iconRe = /^[\u2600-\u27BF\u2B50\u2B55\u23E9-\u23FA\uD83C-\uDBFF]/;
+      ul.innerHTML = bullets.map(b => {
+        const txt = String(b).trim();
+        const cls = iconRe.test(txt) ? ' class="has-icon"' : "";
+        return "<li" + cls + ">" + esc(txt) + "</li>";
+      }).join("");
+    } else {
+      ul.style.display = "none";
+    }
+  }
+
+  function renderAppleStorageBar(totalBytes, usedBytes) {
+    const bar = document.getElementById("apple-storage-bar");
+    const legend = document.getElementById("cat-legend");
+    const validCats = CATEGORIES.filter(c => Number(c.bytes) > 0).sort((a, b) => b.bytes - a.bytes);
+    const catSum = validCats.reduce((acc, c) => acc + Number(c.bytes), 0);
+
+    const denom = Math.max(totalBytes, usedBytes, catSum, 1);
+    const otherUsed = Math.max(0, usedBytes - catSum);
+
+    const segments = validCats.map((c, idx) => ({
+      id: c.id,
+      name: c.name || "其他",
+      bytes: Number(c.bytes),
+      color: c.color || FALLBACK_COLORS[idx % FALLBACK_COLORS.length],
+      isOther: false
+    }));
+
+    if (otherUsed > denom * 0.015) {
+      segments.push({
+        id: "__system_unscanned__",
+        name: "系统及其他未扫描",
+        bytes: otherUsed,
+        color: "",
+        isOther: true
+      });
+    }
+
+    bar.innerHTML = "";
+    segments.forEach(seg => {
+      const pct = Math.max(0.6, (seg.bytes / denom) * 100);
+      const div = document.createElement("div");
+      div.className = "apple-seg" + (seg.isOther ? " is-other" : "");
+      div.style.width = pct.toFixed(3) + "%";
+      if (!seg.isOther) div.style.background = seg.color;
+      div.addEventListener("mousemove", e => {
+        showTooltip(e, {
+          title: seg.name,
+          val: formatBytes(seg.bytes),
+          desc: "占总容量 " + formatPct(seg.bytes, denom) + (usedBytes > 0 ? (" · 占已用空间 " + formatPct(seg.bytes, Math.max(usedBytes, catSum))) : ""),
+          hint: seg.isOther ? "" : "点击筛选下方总表中的该分类"
+        });
+      });
+      div.addEventListener("mouseleave", hideTooltip);
+      if (!seg.isOther) {
+        div.addEventListener("click", () => toggleCategoryFilter(seg.id, seg.name, true));
+      }
+      bar.appendChild(div);
+    });
+
+    /* Inline Legend */
+    legend.innerHTML = "";
+    segments.forEach(seg => {
+      const item = document.createElement("span");
+      const active = !seg.isOther && state.catFilter && state.catFilter.id === seg.id;
+      item.className = "legend-item" + (seg.isOther ? " static" : "") + (active ? " active" : "");
+      item.innerHTML =
+        '<span class="legend-dot" style="background:' + (seg.isOther ? "var(--other-dot)" : esc(seg.color)) + '"></span>' +
+        "<span>" + esc(seg.name) + "</span>" +
+        '<span class="legend-val num">' + formatBytes(seg.bytes, 1) + "</span>";
+      if (!seg.isOther) {
+        item.addEventListener("click", () => toggleCategoryFilter(seg.id, seg.name, true));
+      }
+      legend.appendChild(item);
+    });
+
+    const freeBytes = Math.max(0, totalBytes - usedBytes);
+    if (freeBytes > 0) {
+      const freeItem = document.createElement("span");
+      freeItem.className = "legend-item static";
+      freeItem.innerHTML =
+        '<span class="legend-dot" style="background:var(--track);box-shadow:inset 0 0 0 1px var(--border-strong);"></span>' +
+        "<span>可用空间</span>" +
+        '<span class="legend-val num">' + formatBytes(freeBytes, 1) + "</span>";
+      legend.appendChild(freeItem);
+    }
+  }
+
+  /* ── Screen 2: Squarified Treemap ───────────────────── */
+  function squarify(items, x, y, w, h) {
+    const rects = [];
+    const total = items.reduce((s, it) => s + it.value, 0);
+    if (total <= 0 || w <= 0 || h <= 0 || items.length === 0) return rects;
+
+    const scaled = items
+      .filter(it => it.value > 0)
+      .sort((a, b) => b.value - a.value)
+      .map(it => Object.assign({}, it, { area: (it.value / total) * w * h }));
+
+    function worst(row, side) {
+      if (row.length === 0 || side <= 0) return Infinity;
+      let sum = 0, max = 0, min = Infinity;
+      for (const r of row) {
+        sum += r.area;
+        if (r.area > max) max = r.area;
+        if (r.area < min) min = r.area;
+      }
+      if (sum <= 0 || min <= 0) return Infinity;
+      const s2 = side * side;
+      return Math.max((s2 * max) / (sum * sum), (sum * sum) / (s2 * min));
+    }
+
+    let rx = x, ry = y, rw = w, rh = h;
+    let remaining = scaled.slice();
+
+    while (remaining.length > 0) {
+      const horiz = rw >= rh;
+      const side = horiz ? rh : rw;
+      const row = [remaining[0]];
+      let i = 1;
+      while (i < remaining.length) {
+        const nextRow = row.concat([remaining[i]]);
+        if (worst(nextRow, side) <= worst(row, side)) {
+          row.push(remaining[i]);
+          i++;
+        } else {
+          break;
+        }
+      }
+      const rowArea = row.reduce((s, it) => s + it.area, 0);
+      const thickness = side > 0 ? rowArea / side : 0;
+
+      let cursor = horiz ? ry : rx;
+      for (const item of row) {
+        const len = thickness > 0 ? item.area / thickness : 0;
+        if (horiz) {
+          rects.push({ item, x: rx, y: cursor, w: thickness, h: len });
+        } else {
+          rects.push({ item, x: cursor, y: ry, w: len, h: thickness });
+        }
+        cursor += len;
+      }
+
+      if (horiz) {
+        rx += thickness;
+        rw = Math.max(0, rw - thickness);
+      } else {
+        ry += thickness;
+        rh = Math.max(0, rh - thickness);
+      }
+      remaining = remaining.slice(row.length);
+    }
+    return rects;
+  }
+
+  function renderTreemap() {
+    const stage = document.getElementById("treemap-stage");
+    const crumbsEl = document.getElementById("tm-crumbs");
+    const upBtn = document.getElementById("btn-tm-up");
+    if (!stage) return;
+
+    const currentNode = state.tmStack[state.tmStack.length - 1] || TREEMAP_ROOT;
+
+    /* Breadcrumbs */
+    crumbsEl.innerHTML = "";
+    state.tmStack.forEach((node, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement("span");
+        sep.className = "crumb-sep";
+        sep.textContent = "›";
+        crumbsEl.appendChild(sep);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "crumb" + (idx === state.tmStack.length - 1 ? " current" : "");
+      btn.textContent = node.name || "全部已扫描";
+      if (idx < state.tmStack.length - 1) {
+        btn.addEventListener("click", () => {
+          state.tmStack = state.tmStack.slice(0, idx + 1);
+          renderTreemap();
+        });
+      }
+      crumbsEl.appendChild(btn);
+    });
+    upBtn.style.display = state.tmStack.length > 1 ? "inline-flex" : "none";
+
+    const children = (Array.isArray(currentNode.children) ? currentNode.children : [])
+      .filter(c => Number(c.bytes) > 0);
+
+    stage.innerHTML = "";
+    if (children.length === 0) {
+      stage.innerHTML = '<div class="empty-state">当前层级暂无可展开的空间分布数据</div>';
+      return;
+    }
+
+    const rect = stage.getBoundingClientRect();
+    const pad = 6;
+    const W = Math.max(260, rect.width - pad * 2);
+    const H = Math.max(200, rect.height - pad * 2);
+    const totalBytes = children.reduce((s, c) => s + Number(c.bytes), 0);
+
+    const layout = squarify(
+      children.map(c => ({ data: c, value: Number(c.bytes) })),
+      pad, pad, W, H
+    );
+
+    const gap = 4;
+    layout.forEach(box => {
+      const node = box.item.data;
+      const bw = Math.max(0, box.w - gap);
+      const bh = Math.max(0, box.h - gap);
+      if (bw < 6 || bh < 6) return;
+
+      const tile = document.createElement("div");
+      const riskKey = (node.risk === "safe" || node.risk === "caution" || node.risk === "protected") ? node.risk : "neutral";
+      const isCompact = bh < 88;
+      tile.className = "tm-tile" + (state.tmMode === "risk" ? (" risk-" + riskKey) : "") + (isCompact ? " compact" : "");
+      tile.style.left = (box.x + gap / 2).toFixed(1) + "px";
+      tile.style.top = (box.y + gap / 2).toFixed(1) + "px";
+      tile.style.width = bw.toFixed(1) + "px";
+      tile.style.height = bh.toFixed(1) + "px";
+
+      if (state.tmMode === "category") {
+        const baseColor = CAT_COLOR_MAP.get(node.category) || "#64748B";
+        if (state.theme === "dark") {
+          tile.style.background = hexToRgba(baseColor, 0.19);
+          tile.style.borderColor = hexToRgba(baseColor, 0.36);
+          tile.style.color = "#F5F5F7";
+        } else {
+          tile.style.background = hexToRgba(baseColor, 0.13);
+          tile.style.borderColor = hexToRgba(baseColor, 0.28);
+          tile.style.color = "#1D1D1F";
+        }
+      }
+
+      const hasKids = Array.isArray(node.children) && node.children.some(c => Number(c.bytes) > 0);
+      const showTitle = bw >= 66 && bh >= 34;
+      const showFoot = bw >= 54 && bh >= 52;
+      const showCompactSize = !showFoot && bw >= 42 && bh >= 22;
+
+      if (showTitle) {
+        tile.innerHTML =
+          '<div class="tm-name">' + esc(node.name || "未命名") + "</div>" +
+          (showFoot
+            ? '<div class="tm-foot"><span class="tm-size num">' + formatBytes(node.bytes, 1) + "</span>" +
+              (hasKids && bw >= 108 ? '<span class="tm-drill">下钻 ›</span>' : "") + "</div>"
+            : "");
+      } else if (showCompactSize) {
+        tile.innerHTML = '<div class="tm-size num">' + formatBytes(node.bytes, 0) + "</div>";
+      }
+
+      tile.addEventListener("mousemove", e => {
+        showTooltip(e, {
+          title: node.name || "未命名",
+          val: formatBytes(node.bytes) + " (" + formatPct(node.bytes, totalBytes) + ")",
+          path: node.path || "",
+          desc: node.desc || node.action_tip || "",
+          hint: hasKids ? "点击进入子目录" : (node.id ? "点击定位到下方总表" : "")
+        });
+      });
+      tile.addEventListener("mouseleave", hideTooltip);
+      tile.addEventListener("click", () => {
+        hideTooltip();
+        if (hasKids) {
+          state.tmStack.push(node);
+          renderTreemap();
+        } else if (node.id) {
+          locateInMasterTable(node.id, node.path);
+        }
+      });
+
+      stage.appendChild(tile);
+    });
+  }
+
+  /* ── Screen 2: Top 5 Offenders ──────────────────────── */
+  function renderTopOffenders() {
+    const listEl = document.getElementById("offender-list");
+    if (!listEl) return;
+
+    let items = TOP_OFFENDERS.slice(0, 5);
+    if (items.length === 0) {
+      items = MASTER_ROWS
+        .slice()
+        .sort((a, b) => b.bytes - a.bytes)
+        .slice(0, 5)
+        .map(r => ({
+          id: r.id,
+          name: r.name,
+          path: r.path,
+          bytes: r.bytes,
+          risk: r.risk,
+          desc: r.reason || r.action_tip || r.path
+        }));
+    }
+
+    if (items.length === 0) {
+      listEl.innerHTML = '<div class="empty-state">暂无空间占用大户数据</div>';
+      return;
+    }
+
+    const maxBytes = Math.max(...items.map(i => Number(i.bytes) || 0), 1);
+    listEl.innerHTML = "";
+    items.forEach((item, idx) => {
+      const risk = (item.risk === "safe" || item.risk === "caution" || item.risk === "protected") ? item.risk : "caution";
+      const pct = Math.max(4, ((Number(item.bytes) || 0) / maxBytes) * 100);
+      const row = document.createElement("div");
+      row.className = "offender-row";
+      row.innerHTML =
+        '<div class="offender-top">' +
+          '<div class="offender-left">' +
+            '<span class="rank-num num">' + (idx + 1) + "</span>" +
+            '<span class="risk-dot ' + risk + '"></span>' +
+            '<span class="offender-name" title="' + esc(item.name) + '">' + esc(item.name) + "</span>" +
+          "</div>" +
+          '<span class="offender-size num">' + formatBytes(item.bytes, 1) + "</span>" +
+        "</div>" +
+        '<div class="offender-bar-track"><div class="offender-bar-fill ' + risk + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+        '<div class="offender-desc" title="' + esc(item.desc || item.path || "") + '">' + esc(item.desc || item.path || "点击查看详情") + "</div>";
+      row.addEventListener("click", () => locateInMasterTable(item.id, item.path));
+      listEl.appendChild(row);
+    });
+  }
+
+  /* ── Screen 3: Tabs, Filters & Master Table ─────────── */
+  function buildTabs() {
+    const safeCnt = MASTER_ROWS.filter(r => r.risk === "safe").length;
+    const cautionCnt = MASTER_ROWS.filter(r => r.risk === "caution").length;
+    const protectedCnt = MASTER_ROWS.filter(r => r.risk === "protected").length;
+
+    const tabs = [
+      { id: "all", label: "总表全部", count: MASTER_ROWS.length },
+      { id: "safe", label: "🟢 放心清理", count: safeCnt },
+      { id: "caution", label: "🟡 确认后清", count: cautionCnt }
+    ];
+    if (ALL_ORPHAN_ROWS.length > 0) {
+      tabs.push({ id: "orphan", label: "👻 软件残留", count: ALL_ORPHAN_ROWS.length });
+    }
+    if (DUP_GROUPS.length > 0) {
+      tabs.push({ id: "duplicate", label: "👯 重复文件", count: DUP_GROUPS.length });
+    }
+    if (OPT_PLAN.length > 0) {
+      tabs.push({ id: "plan", label: "🗂️ 全面优化方案", count: OPT_PLAN.length });
+    }
+    tabs.push({ id: "protected", label: "🔴 系统保护", count: protectedCnt });
+
+    const bar = document.getElementById("tab-bar");
+    bar.innerHTML = "";
+    tabs.forEach(t => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tab-btn" + (state.activeTab === t.id ? " active" : "");
+      btn.innerHTML = esc(t.label) + ' <span class="tab-count num">' + t.count + "</span>";
+      btn.addEventListener("click", () => {
+        state.activeTab = t.id;
+        renderTabsAndMaster();
+      });
+      bar.appendChild(btn);
+    });
+  }
+
+  function populateDriveFilter() {
+    const drives = new Set();
+    MASTER_ROWS.forEach(r => { if (r.drive) drives.add(r.drive); });
+    ALL_ORPHAN_ROWS.forEach(r => { if (r.drive) drives.add(r.drive); });
+
+    const sel = document.getElementById("drive-filter");
+    if (!sel) return;
+    if (drives.size > 1) {
+      sel.style.display = "inline-block";
+      sel.innerHTML = '<option value="ALL">全部磁盘</option>' +
+        Array.from(drives).map(d => '<option value="' + esc(d) + '">仅看 ' + esc(d) + "</option>").join("");
+      sel.value = state.driveFilter;
+    } else {
+      sel.style.display = "none";
+    }
+  }
+
+  function getFilteredRows() {
+    let rows;
+    if (state.activeTab === "safe") rows = MASTER_ROWS.filter(r => r.risk === "safe");
+    else if (state.activeTab === "caution") rows = MASTER_ROWS.filter(r => r.risk === "caution");
+    else if (state.activeTab === "protected") rows = MASTER_ROWS.filter(r => r.risk === "protected");
+    else if (state.activeTab === "orphan") rows = ALL_ORPHAN_ROWS.slice();
+    else rows = MASTER_ROWS.slice();
+
+    if (state.catFilter && state.activeTab !== "orphan") {
+      rows = rows.filter(r => r.category === state.catFilter.id || r.category_name === state.catFilter.name);
+    }
+    if (state.driveFilter !== "ALL") {
+      rows = rows.filter(r => r.drive === state.driveFilter);
+    }
+    if (state.search.trim()) {
+      const q = state.search.trim().toLowerCase();
+      rows = rows.filter(r =>
+        (r.name && r.name.toLowerCase().includes(q)) ||
+        (r.path && r.path.toLowerCase().includes(q)) ||
+        (r.category_name && r.category_name.toLowerCase().includes(q)) ||
+        (r.reason && r.reason.toLowerCase().includes(q)) ||
+        (r.action_tip && r.action_tip.toLowerCase().includes(q))
+      );
+    }
+
+    const riskOrder = { safe: 0, caution: 1, protected: 2 };
+    if (state.sortBy === "risk") {
+      rows.sort((a, b) => (riskOrder[a.risk] - riskOrder[b.risk]) || (b.bytes - a.bytes));
+    } else if (state.sortBy === "stale") {
+      rows.sort((a, b) => ((b.days_old || -1) - (a.days_old || -1)) || (b.bytes - a.bytes));
+    } else {
+      rows.sort((a, b) => b.bytes - a.bytes);
+    }
+    return rows;
+  }
+
+  function renderTabsAndMaster() {
+    buildTabs();
+
+    const filterBar = document.getElementById("filter-bar");
+    const catChip = document.getElementById("cat-filter-chip");
+    const catLbl = document.getElementById("cat-filter-label");
+    const container = document.getElementById("master-content");
+
+    const isTableView = state.activeTab !== "duplicate" && state.activeTab !== "plan";
+    filterBar.style.display = (state.activeTab === "plan") ? "none" : "flex";
+    document.getElementById("sort-select").style.display = isTableView ? "inline-block" : "none";
+    const driveEl = document.getElementById("drive-filter");
+    if (!isTableView) driveEl.style.display = "none";
+    else populateDriveFilter();
+
+    if (state.catFilter && isTableView) {
+      catLbl.textContent = "分类：" + state.catFilter.name;
+      catChip.style.display = "inline-flex";
+    } else {
+      catChip.style.display = "none";
+    }
+
+    COPY_REGISTRY.clear();
+    copySeq = 0;
+
+    if (state.activeTab === "duplicate") {
+      renderDuplicateView(container);
+    } else if (state.activeTab === "plan") {
+      renderOptimizationPlan(container);
+    } else {
+      renderMasterTable(container, getFilteredRows());
+    }
+    updateSelectSafeButton();
+  }
+
+  function renderMasterTable(container, rows) {
+    if (rows.length === 0) {
+      container.innerHTML = '<div class="empty-state">当前筛选条件下没有匹配的项目</div>';
+      return;
+    }
+
+    const multiDrive = new Set(MASTER_ROWS.map(r => r.drive).filter(Boolean)).size > 1;
+    let html =
+      '<div class="table-wrap"><table class="master-table">' +
+        "<thead><tr>" +
+          '<th class="col-check">选择</th>' +
+          "<th>项目 / 路径</th>" +
+          '<th class="col-cat">分类</th>' +
+          '<th class="col-size">体积</th>' +
+          '<th class="col-risk">安全等级</th>' +
+          "<th>诊断与建议</th>" +
+          '<th class="col-actions">操作</th>' +
+        "</tr></thead><tbody>";
+
+    rows.forEach(r => {
+      const checked = state.selectedIds.has(r.id);
+      const isExpanded = state.expandedIds.has(r.id);
+      const hasSubs = r.sub_items && r.sub_items.length > 0;
+      const pathKey = r.path ? registerCopy(r.path, "路径") : "";
+      const cmdKey = r.open_cmd ? registerCopy(r.open_cmd, "打开文件夹命令") : "";
+
+      const kindBadge = r.kind === "orphan"
+        ? '<span class="micro-tag orphan">' + esc(r.kind_label || "软件残留") + "</span>"
+        : (r.kind === "duplicate" ? '<span class="micro-tag">重复副本</span>' : "");
+      const staleBadge = (r.days_old != null && r.days_old >= 90)
+        ? '<span class="micro-tag stale">闲置 ' + r.days_old + " 天</span>"
+        : "";
+      const driveBadge = (multiDrive && r.drive)
+        ? '<span class="micro-tag">' + esc(r.drive) + "</span>"
+        : "";
+
+      html +=
+        '<tr class="data-row' + (checked ? " is-checked" : "") + (hasSubs ? " has-subs" : "") + '" data-row-id="' + esc(r.id) + '">' +
+          '<td class="col-check">' +
+            (r.risk === "protected"
+              ? '<span class="lock-cell" title="系统保护项，禁止勾选清理"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>'
+              : '<input class="cb-input" type="checkbox" data-toggle-id="' + esc(r.id) + '"' + (checked ? " checked" : "") + ' aria-label="勾选 ' + esc(r.name) + '" />') +
+          "</td>" +
+          "<td>" +
+            '<div class="item-name-line">' +
+              '<span class="item-name">' + esc(r.name) + "</span>" +
+              driveBadge + kindBadge + staleBadge +
+            "</div>" +
+            (r.path ? '<div class="item-path mono" title="' + esc(r.path) + '">' + esc(r.path) + "</div>" : "") +
+            (hasSubs
+              ? '<button class="expand-btn" type="button" data-expand-id="' + esc(r.id) + '">' +
+                  (isExpanded ? "▾ 收起子目录" : ("▸ 展开 " + r.sub_items.length + " 个子目录")) +
+                "</button>"
+              : "") +
+          "</td>" +
+          '<td class="col-cat"><span class="cat-pill">' + esc(r.category_name) + "</span></td>" +
+          '<td class="col-size">' +
+            '<div class="size-main num">' + formatBytes(r.bytes) + "</div>" +
+            (r.file_count > 0 ? '<div class="size-sub num">' + formatCount(r.file_count) + " 个文件</div>" : "") +
+          "</td>" +
+          '<td class="col-risk">' +
+            '<span class="risk-pill ' + r.risk + '"><span class="risk-dot ' + r.risk + '"></span>' + esc(r.risk_label) + "</span>" +
+          "</td>" +
+          "<td>" +
+            (r.reason ? '<div class="diag-reason">' + esc(r.reason) + "</div>" : "") +
+            (r.action_tip ? '<div class="diag-tip">建议：' + esc(r.action_tip) + "</div>" : "") +
+          "</td>" +
+          '<td class="col-actions">' +
+            '<div class="action-group">' +
+              (pathKey ? '<button class="icon-btn" type="button" data-copy-key="' + pathKey + '" title="复制路径">路径</button>' : "") +
+              (cmdKey ? '<button class="icon-btn" type="button" data-copy-key="' + cmdKey + '" title="复制打开文件夹命令">定位</button>' : "") +
+            "</div>" +
+          "</td>" +
+        "</tr>";
+
+      if (hasSubs && isExpanded) {
+        html += '<tr class="sub-drawer-row"><td colspan="7"><div class="sub-list">';
+        r.sub_items.forEach(sub => {
+          const subKey = sub.path ? registerCopy(sub.path, "子目录路径") : "";
+          html +=
+            '<div class="sub-item">' +
+              '<div class="sub-left">' +
+                '<div class="sub-title">' + esc(sub.display_name || sub.name || "子目录") + "</div>" +
+                (sub.note ? '<div class="sub-meta">' + esc(sub.note) + "</div>" : "") +
+                (sub.path ? '<div class="sub-meta mono">' + esc(sub.path) + "</div>" : "") +
+              "</div>" +
+              '<div class="sub-right">' +
+                '<span class="sub-bytes num">' + formatBytes(sub.bytes) + "</span>" +
+                (subKey ? '<button class="icon-btn" type="button" data-copy-key="' + subKey + '">复制</button>' : "") +
+              "</div>" +
+            "</div>";
+        });
+        html += "</div></td></tr>";
+      }
+    });
+
+    html += "</tbody></table></div>";
+    container.innerHTML = html;
+  }
+
+  function renderDuplicateView(container) {
+    const q = state.search.trim().toLowerCase();
+    const groups = DUP_GROUPS.filter(g => {
+      if (!q) return true;
+      const files = Array.isArray(g.files) ? g.files : [];
+      return (g.file_name && g.file_name.toLowerCase().includes(q)) ||
+        files.some(f => f.path && f.path.toLowerCase().includes(q));
+    });
+
+    if (groups.length === 0) {
+      container.innerHTML = '<div class="empty-state">没有匹配的重复文件组</div>';
+      return;
+    }
+
+    const totalReclaim = groups.reduce((s, g) => s + (Number(g.reclaimable_bytes) || 0), 0);
+    let html =
+      '<div class="dup-banner">' +
+        '<span>共发现 <strong class="num">' + groups.length + "</strong> 组内容完全一致的重复文件（SHA-256 指纹校验），每组保留 1 份即可</span>" +
+        '<strong class="num">可回收 ' + formatBytes(totalReclaim) + "</strong>" +
+      '</div><div class="dup-grid">';
+
+    groups.forEach((g, idx) => {
+      const gid = g.id || ("dup_" + idx);
+      const checked = state.selectedIds.has(gid);
+      const files = (Array.isArray(g.files) ? g.files : []).slice();
+      /* Identify newest (smallest days_old or latest modified) & oldest copy */
+      let keepIdx = 0;
+      let oldestIdx = -1;
+      if (files.length > 1) {
+        let bestAge = Infinity;
+        let worstAge = -1;
+        let hasDays = files.some(f => f.days_old != null);
+        if (hasDays) {
+          files.forEach((f, fi) => {
+            const d = f.days_old != null ? Number(f.days_old) : Infinity;
+            if (d < bestAge) { bestAge = d; keepIdx = fi; }
+            if (f.days_old != null && d > worstAge) { worstAge = d; oldestIdx = fi; }
+          });
+        } else {
+          let latestMod = "";
+          let earliestMod = "\uffff";
+          files.forEach((f, fi) => {
+            const m = String(f.modified || "");
+            if (m && m > latestMod) { latestMod = m; keepIdx = fi; }
+            if (m && m < earliestMod) { earliestMod = m; oldestIdx = fi; }
+          });
+        }
+        if (oldestIdx === keepIdx) oldestIdx = -1;
+      }
+
+      html +=
+        '<div class="dup-card' + (checked ? " is-checked" : "") + '">' +
+          '<div class="dup-head">' +
+            '<div class="dup-head-left">' +
+              '<input class="cb-input" type="checkbox" data-toggle-id="' + esc(gid) + '"' + (checked ? " checked" : "") + ' aria-label="勾选重复组 ' + esc(g.file_name) + '" />' +
+              '<span class="dup-fname">' + esc(g.file_name || "未命名文件") + "</span>" +
+            "</div>" +
+            '<div class="dup-stats num">' +
+              '<span class="micro-tag">共 ' + (g.copies || files.length) + " 份</span>" +
+              '<span class="micro-tag">单份 ' + formatBytes(g.size_each) + "</span>" +
+              '<span class="dup-save">可省 ' + formatBytes(g.reclaimable_bytes) + "</span>" +
+            "</div>" +
+          "</div>" +
+          '<div class="dup-copies">';
+
+      files.forEach((f, fi) => {
+        const isKeep = fi === keepIdx;
+        const isOldest = fi === oldestIdx;
+        const roleLabel = isKeep ? "建议保留 · 最新" : (isOldest ? "最旧副本 · 可清理" : "可清理副本");
+        const pKey = f.path ? registerCopy(f.path, "文件路径") : "";
+        const cKey = f.open_cmd ? registerCopy(f.open_cmd, "打开文件夹命令") : "";
+        html +=
+          '<div class="dup-copy-row">' +
+            '<div style="min-width:0;flex:1;">' +
+              '<div class="dup-copy-path mono">' + esc(f.path || "") + "</div>" +
+              '<div class="dup-copy-sub">' +
+                '<span class="copy-role ' + (isKeep ? "keep" : "redundant") + '">' + roleLabel + "</span>" +
+                (f.drive ? "<span>所在盘：" + esc(f.drive) + "</span>" : "") +
+                (f.modified ? "<span>修改于 " + esc(f.modified) + "</span>" : "") +
+                (f.days_old != null ? '<span class="num">已 ' + f.days_old + " 天未动</span>" : "") +
+              "</div>" +
+            "</div>" +
+            '<div class="action-group">' +
+              (pKey ? '<button class="icon-btn" type="button" data-copy-key="' + pKey + '">路径</button>' : "") +
+              (cKey ? '<button class="icon-btn" type="button" data-copy-key="' + cKey + '">定位</button>' : "") +
+            "</div>" +
+          "</div>";
+      });
+
+      html += "</div></div>";
+    });
+
+    html += "</div>";
+    container.innerHTML = html;
+  }
+
+  function renderOptimizationPlan(container) {
+    if (OPT_PLAN.length === 0) {
+      container.innerHTML = '<div class="empty-state">暂无全面优化建议</div>';
+      return;
+    }
+
+    let html = '<div class="plan-grid">';
+    OPT_PLAN.forEach(card => {
+      const p = String(card.priority || "中");
+      const pCls = p.includes("高") ? "prio-high" : p.includes("低") ? "prio-low" : "prio-mid";
+      const impactText = card.impact_label || (Number(card.impact_bytes) > 0 ? ("预计释放 " + formatBytes(card.impact_bytes)) : "提升整洁度");
+      const steps = Array.isArray(card.steps) ? card.steps.filter(Boolean) : [];
+
+      html +=
+        '<article class="plan-card">' +
+          '<div class="plan-top">' +
+            '<div class="plan-badges">' +
+              (card.area ? '<span class="cat-pill">' + esc(card.area) + "</span>" : "") +
+              '<span class="prio-pill ' + pCls + '">' + esc(p) + "优先级</span>" +
+            "</div>" +
+            '<span class="impact-pill num">' + esc(impactText) + "</span>" +
+          "</div>" +
+          '<h3 class="plan-title">' + esc(card.title || "优化建议") + "</h3>" +
+          (card.description ? '<p class="plan-desc">' + esc(card.description) + "</p>" : "") +
+          (steps.length > 0
+            ? '<ol class="plan-steps">' + steps.map((s, i) =>
+                '<li><span class="step-num num">' + (i + 1) + "</span><span>" + esc(s) + "</span></li>"
+              ).join("") + "</ol>"
+            : "") +
+        "</article>";
+    });
+    html += "</div>";
+    container.innerHTML = html;
+  }
+
+  /* ── Selection & Floating Bottom Bar ────────────────── */
+  function updateSimBar() {
+    const bar = document.getElementById("sim-bar");
+    let count = 0;
+    let totalBytes = 0;
+    state.selectedIds.forEach(id => {
+      const item = SELECTABLE_MAP.get(id);
+      if (item) {
+        count++;
+        totalBytes += Number(item.bytes) || 0;
+      }
+    });
+
+    if (count === 0) {
+      bar.classList.remove("visible");
+    } else {
+      const { free } = getDiskTotals();
+      document.getElementById("sim-count").textContent = String(count);
+      document.getElementById("sim-reclaim").textContent = formatBytes(totalBytes);
+      document.getElementById("sim-after").textContent = formatBytes(free + totalBytes, 1);
+      bar.classList.add("visible");
+    }
+    updateSelectSafeButton();
+  }
+
+  function getSafePrimaryRows() {
+    return MASTER_ROWS.filter(r => r.risk === "safe" && !["large_file", "stale", "duplicate"].includes(r.kind));
+  }
+
+  function updateSelectSafeButton() {
+    const safeRows = getSafePrimaryRows();
+    const btn = document.getElementById("btn-select-safe");
+    const lbl = document.getElementById("btn-select-safe-label");
+    if (!btn || !lbl) return;
+    if (safeRows.length === 0) {
+      btn.style.display = "none";
+      return;
+    }
+    const allChecked = safeRows.every(r => state.selectedIds.has(r.id));
+    lbl.textContent = allChecked ? "取消勾选放心清理" : ("一键勾选放心清理 (" + safeRows.length + ")");
+  }
+
+  function toggleAllSafe() {
+    const safeRows = getSafePrimaryRows();
+    const allChecked = safeRows.length > 0 && safeRows.every(r => state.selectedIds.has(r.id));
+    safeRows.forEach(r => {
+      if (allChecked) state.selectedIds.delete(r.id);
+      else state.selectedIds.add(r.id);
+    });
+    renderTabsAndMaster();
+    updateSimBar();
+    showToast(allChecked ? "已取消放心清理勾选" : ("已勾选 " + safeRows.length + " 项放心清理内容"));
+  }
+
+  function copyCleanupPlan() {
+    const picked = [];
+    let total = 0;
+    state.selectedIds.forEach(id => {
+      const item = SELECTABLE_MAP.get(id);
+      if (item) {
+        picked.push(item);
+        total += Number(item.bytes) || 0;
+      }
+    });
+    if (picked.length === 0) return;
+
+    picked.sort((a, b) => b.bytes - a.bytes);
+    const lines = [
+      "# 硬盘清理执行计划",
+      "- 生成时间：" + (META.scan_time || new Date().toLocaleString("zh-CN")),
+      "- 勾选项目：" + picked.length + " 项",
+      "- 预计释放：" + formatBytes(total),
+      "",
+      "## 待清理明细"
+    ];
+    picked.forEach((it, i) => {
+      lines.push((i + 1) + ". [" + (it.risk_label || it.risk) + "] " + it.name + "（" + formatBytes(it.bytes) + "）");
+      if (it.path) lines.push("   - 路径：" + it.path);
+      if (it.action_tip) lines.push("   - 建议：" + it.action_tip);
+      if (it.open_cmd) lines.push("   - 定位命令：" + it.open_cmd);
+    });
+    copyText(lines.join("\n"), "已复制清理计划（" + picked.length + " 项 · " + formatBytes(total) + "）");
+  }
+
+  /* ── Export UTF-8 BOM CSV ───────────────────────────── */
+  function csvCell(v) {
+    const s = String(v == null ? "" : v);
+    if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+
+  function exportCsv() {
+    const headers = ["项目名称", "路径", "所在磁盘", "分类", "类型", "体积", "字节数", "文件数", "安全等级", "闲置天数", "诊断原因", "清理建议", "定位命令"];
+    const allRows = MASTER_ROWS.concat(EXTRA_ORPHAN_ROWS);
+    const lines = [headers.map(csvCell).join(",")];
+
+    allRows.forEach(r => {
+      lines.push([
+        r.name,
+        r.path,
+        r.drive,
+        r.category_name,
+        r.kind_label || r.kind,
+        formatBytes(r.bytes),
+        r.bytes,
+        r.file_count || "",
+        r.risk_label,
+        r.days_old != null ? r.days_old : "",
+        r.reason,
+        r.action_tip,
+        r.open_cmd
+      ].map(csvCell).join(","));
+    });
+
+    const csvContent = "\uFEFF" + lines.join("\r\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    a.href = url;
+    a.download = "硬盘空间体检总表_" + stamp + ".csv";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast("已导出 UTF-8 CSV 总表（Excel 可直接打开）");
+  }
+
+  /* ── Navigation & Cross-Filtering ───────────────────── */
+  function toggleCategoryFilter(catId, catName, scrollToTable) {
+    if (state.catFilter && state.catFilter.id === catId) {
+      state.catFilter = null;
+    } else {
+      state.catFilter = { id: catId, name: catName };
+      if (state.activeTab === "duplicate" || state.activeTab === "plan" || state.activeTab === "orphan") {
+        state.activeTab = "all";
+      }
+    }
+    const { total, used } = getDiskTotals();
+    renderAppleStorageBar(total, used);
+    renderTabsAndMaster();
+    if (scrollToTable && state.catFilter) {
+      document.getElementById("master-section").scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  function jumpToTab(tabId) {
+    state.activeTab = tabId;
+    state.catFilter = null;
+    const { total, used } = getDiskTotals();
+    renderAppleStorageBar(total, used);
+    renderTabsAndMaster();
+    document.getElementById("master-section").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function locateInMasterTable(id, path) {
+    let target = MASTER_ROWS.find(r => id && r.id === id);
+    if (!target && path) {
+      const lp = path.toLowerCase();
+      target = MASTER_ROWS.find(r => r.path && r.path.toLowerCase() === lp);
+    }
+    state.activeTab = "all";
+    state.catFilter = null;
+    state.driveFilter = "ALL";
+    state.search = "";
+    const searchEl = document.getElementById("search-input");
+    if (searchEl) searchEl.value = "";
+    renderTabsAndMaster();
+
+    if (!target) {
+      document.getElementById("master-section").scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    requestAnimationFrame(() => {
+      const allRows = document.querySelectorAll("tr.data-row");
+      let rowEl = null;
+      for (let i = 0; i < allRows.length; i++) {
+        if (allRows[i].getAttribute("data-row-id") === target.id) {
+          rowEl = allRows[i];
+          break;
+        }
+      }
+      if (rowEl) {
+        rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        rowEl.classList.remove("flash-highlight");
+        void rowEl.offsetWidth;
+        rowEl.classList.add("flash-highlight");
+      }
+    });
+  }
+
+  /* ── Tooltip ────────────────────────────────────────── */
+  const ttEl = document.getElementById("tooltip");
+  function showTooltip(e, info) {
+    if (!ttEl) return;
+    ttEl.innerHTML =
+      '<div class="tt-row"><span class="tt-title">' + esc(info.title) + '</span><span class="tt-val num">' + esc(info.val) + "</span></div>" +
+      (info.path ? '<div class="tt-path mono">' + esc(info.path) + "</div>" : "") +
+      (info.desc ? '<div class="tt-desc">' + esc(info.desc) + "</div>" : "") +
+      (info.hint ? '<div class="tt-hint">' + esc(info.hint) + "</div>" : "");
+    ttEl.classList.add("show");
+
+    const pad = 14;
+    const w = ttEl.offsetWidth || 280;
+    const h = ttEl.offsetHeight || 90;
+    let x = e.clientX + 14;
+    let y = e.clientY + 14;
+    if (x + w + pad > window.innerWidth) x = Math.max(pad, e.clientX - w - 14);
+    if (y + h + pad > window.innerHeight) y = Math.max(pad, e.clientY - h - 14);
+    ttEl.style.left = x + "px";
+    ttEl.style.top = y + "px";
+  }
+
+  function hideTooltip() {
+    if (ttEl) ttEl.classList.remove("show");
+  }
+
+  /* ── Event Bindings ─────────────────────────────────── */
+  function bindEvents() {
+    document.getElementById("btn-export-csv").addEventListener("click", exportCsv);
+    document.getElementById("btn-theme").addEventListener("click", () => {
+      applyTheme(state.theme === "dark" ? "light" : "dark");
+    });
+    document.getElementById("btn-select-safe").addEventListener("click", toggleAllSafe);
+    document.getElementById("btn-sim-clear").addEventListener("click", () => {
+      state.selectedIds.clear();
+      renderTabsAndMaster();
+      updateSimBar();
+    });
+    document.getElementById("btn-sim-copy").addEventListener("click", copyCleanupPlan);
+
+    document.querySelectorAll("[data-jump-tab]").forEach(btn => {
+      btn.addEventListener("click", () => jumpToTab(btn.getAttribute("data-jump-tab")));
+    });
+
+    document.querySelectorAll("[data-tm-mode]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.tmMode = btn.getAttribute("data-tm-mode");
+        document.querySelectorAll("[data-tm-mode]").forEach(b => b.classList.toggle("active", b === btn));
+        renderTreemap();
+      });
+    });
+
+    document.getElementById("btn-tm-up").addEventListener("click", () => {
+      if (state.tmStack.length > 1) {
+        state.tmStack.pop();
+        renderTreemap();
+      }
+    });
+
+    document.getElementById("search-input").addEventListener("input", e => {
+      state.search = e.target.value;
+      renderTabsAndMaster();
+    });
+
+    document.getElementById("drive-filter").addEventListener("change", e => {
+      state.driveFilter = e.target.value;
+      renderTabsAndMaster();
+    });
+
+    document.getElementById("sort-select").addEventListener("change", e => {
+      state.sortBy = e.target.value;
+      renderTabsAndMaster();
+    });
+
+    document.getElementById("btn-clear-cat").addEventListener("click", () => {
+      state.catFilter = null;
+      const { total, used } = getDiskTotals();
+      renderAppleStorageBar(total, used);
+      renderTabsAndMaster();
+    });
+
+    /* Event delegation for Master Table / Duplicate Cards */
+    document.getElementById("master-content").addEventListener("click", e => {
+      const copyBtn = e.target.closest("[data-copy-key]");
+      if (copyBtn) {
+        const entry = COPY_REGISTRY.get(copyBtn.getAttribute("data-copy-key"));
+        if (entry) copyText(entry.text, "已复制" + entry.label);
+        return;
+      }
+
+      const expBtn = e.target.closest("[data-expand-id]");
+      if (expBtn) {
+        const id = expBtn.getAttribute("data-expand-id");
+        if (state.expandedIds.has(id)) state.expandedIds.delete(id);
+        else state.expandedIds.add(id);
+        renderTabsAndMaster();
+        return;
+      }
+
+      if (!e.target.closest("input, button, a")) {
+        const subRow = e.target.closest("tr.data-row.has-subs");
+        if (subRow) {
+          const id = subRow.getAttribute("data-row-id");
+          if (id) {
+            if (state.expandedIds.has(id)) state.expandedIds.delete(id);
+            else state.expandedIds.add(id);
+            renderTabsAndMaster();
+          }
+        }
+      }
+    });
+
+    document.getElementById("master-content").addEventListener("change", e => {
+      const cb = e.target.closest("[data-toggle-id]");
+      if (!cb) return;
+      const id = cb.getAttribute("data-toggle-id");
+      if (cb.checked) state.selectedIds.add(id);
+      else state.selectedIds.delete(id);
+
+      const row = cb.closest("tr.data-row, .dup-card");
+      if (row) row.classList.toggle("is-checked", cb.checked);
+      updateSimBar();
+    });
+
+    let resizeTimer = null;
+    window.addEventListener("resize", () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(renderTreemap, 120);
+    });
+    if (typeof ResizeObserver === "function") {
+      const stageEl = document.getElementById("treemap-stage");
+      if (stageEl) {
+        const ro = new ResizeObserver(() => {
+          clearTimeout(resizeTimer);
+          resizeTimer = setTimeout(renderTreemap, 60);
+        });
+        ro.observe(stageEl);
+      }
+    }
+  }
+
+  /* ── Init ───────────────────────────────────────────── */
+  function init() {
+    let savedTheme = "light";
+    try {
+      const t = localStorage.getItem("disk_cleaner_theme_v2");
+      if (t === "dark" || t === "light") savedTheme = t;
+    } catch (_) {}
+
+    bindEvents();
+    renderHeader();
+    renderHero();
+    renderTopOffenders();
+    populateDriveFilter();
+    renderTabsAndMaster();
+    updateSimBar();
+    applyTheme(savedTheme);
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

@@ -114,7 +114,6 @@ $AppKnowledge = [ordered]@{
     "cargo"        = @{ name = "Rust Cargo 依赖缓存"; category = "dev"; risk = "safe"; reason = "Rust 编译留下的源码包和注册表缓存。"; tip = "可安全清理 cache 子目录。" }
     "vscode"       = @{ name = "VS Code 编辑器缓存"; category = "dev"; risk = "caution"; reason = "代码编辑器的插件缓存、工作区索引与更新包。"; tip = "优先清理 Cache / CachedData 子目录，不要删除整个配置目录。" }
     "cursor"       = @{ name = "Cursor 编辑器缓存"; category = "dev"; risk = "caution"; reason = "Cursor AI 编辑器的缓存与索引数据。"; tip = "可清理 Cache / CachedData 子目录，保留配置与登录状态。" }
-    "workbuddy"    = @{ name = "WorkBuddy 桌面助手数据"; category = "dev"; risk = "caution"; reason = "WorkBuddy 客户端的本地缓存、技能包和工作区记录。"; tip = "正在使用的 AI 助手目录，切勿整目录删除，可在设置里清缓存。" }
     "antigravity"  = @{ name = "Antigravity 工具数据"; category = "dev"; risk = "caution"; reason = "本地 AI 工具的缓存与会话媒体附件。"; tip = "按需清理旧会话临时产物，保留配置和技能。" }
     "steam"        = @{ name = "Steam 游戏库与缓存"; category = "media"; risk = "caution"; reason = "已安装的 Steam 游戏本体与着色器缓存，往往占几十到上百 GB。"; tip = "在 Steam 客户端右键卸载不玩的游戏，存档通常有云同步。" }
     "epic"         = @{ name = "Epic Games 游戏目录"; category = "media"; risk = "caution"; reason = "Epic 平台安装的游戏本体与更新缓存。"; tip = "在 Epic 客户端中卸载不玩的游戏。" }
@@ -666,7 +665,7 @@ function Detect-OrphanApps {
         "licensing", "softwareprotectionplatform", "defender", "security", "appx", "store", "winget",
         "pip", "npm", "npmcache", "yarn", "pnpm", "nuget", "dotnet", "python", "pypa", "uv", "cargo",
         "rustup", "gradle", "maven", "java", "oracle", "sun", "git", "github", "wsl", "chocolatey",
-        "scoop", "msys64", "mingw64", "workbuddy", "antigravity", "gemini", "claude", "codex",
+        "scoop", "msys64", "mingw64", "antigravity", "gemini", "claude", "codex",
         "tencent", "wechat", "xwechat", "qq", "jianyingpro", "bytedance"
     )
     foreach ($an in $allowNames) { [void]$safeAllowlist.Add($an) }

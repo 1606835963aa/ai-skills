@@ -561,13 +561,6 @@ APP_KNOWLEDGE: Dict[str, Tuple[str, str, str, str, str]] = {
         "Codex AI 编程工具的本地会话记录、日志与依赖缓存。",
         "可清理老旧日志和临时缓存，保留核心配置目录。",
     ),
-    "workbuddy": (
-        "WorkBuddy 桌面助手数据",
-        "dev",
-        "caution",
-        "WorkBuddy 客户端的本地缓存、技能包和工作区记录。",
-        "属于正在使用的 AI 助手目录，请勿整目录删除，可在软件设置里清缓存。",
-    ),
     "rustup": (
         "Rust 工具链 (rustup)",
         "dev",
@@ -722,7 +715,7 @@ ORPHAN_SAFE_ALLOWLIST: Set[str] = {
     "playwright", "puppeteer", "ms-playwright", "selenium", "chromium", "cef", "electron",
     "mesa", "mesa_shader_cache", "opengl", "vulkan", "gpu", "shader", "shadercache",
     "huggingface", "torch", "pytorch", "tensorflow", "keras", "nltk", "spacy", "ollama",
-    "openai", "anthropic", "claude", "gemini", "antigravity", "codex", "workbuddy",
+    "openai", "anthropic", "claude", "gemini", "antigravity", "codex",
     "cursor", "vscode", "code", "jetbrains", "google", "mozilla", "adobe", "tencent",
     "baidu", "alibaba", "bytedance", "netease", "kingsoft", "wps",
     # 通用容器名
@@ -3782,7 +3775,7 @@ def render_html_from_data(data: Dict[str, Any], template_path: Path, html_out: P
 
 
 def print_chat_breakdown(data: Dict[str, Any]) -> None:
-    """输出结构化两段式对话清理清单（Part 1 无损清理项 + Part 2 编号需确认项），供 WorkBuddy 直接格式化展示。"""
+    """输出结构化两段式对话清理清单（Part 1 无损清理项 + Part 2 编号需确认项），供 AI 助手直接格式化展示。"""
     master = data.get("master_table", [])
     overlay_kinds = {"large_file", "stale", "duplicate"}
 
@@ -3896,7 +3889,7 @@ def main() -> int:
         render_html_from_data(data, tpl_path, html_path)
         html_generated = str(html_path)
 
-    # 输出简短中文摘要到 stdout，方便 WorkBuddy 与用户阅读
+    # 输出简短中文摘要到 stdout，方便 AI 助手与用户阅读
     meta = data["meta"]
     s = data["summary"]
     print(f"=== 硬盘只读体检完成（{meta['tier_name']}）===")

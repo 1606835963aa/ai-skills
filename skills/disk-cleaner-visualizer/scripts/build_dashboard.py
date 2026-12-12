@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Set
@@ -72,8 +73,41 @@ def _update_treemap_nodes(nodes: List[Dict[str, Any]], overrides: Dict[str, Any]
             _update_treemap_nodes(children, overrides)
 
 
+def _compute_deduped_caution_bytes(items: List[Dict[str, Any]]) -> int:
+    """按路径前缀去重叠计算净 caution 可清理字节数（避免文件夹与内部 stale/large 文件重复叠加）。"""
+    cands: List[tuple] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        r = it.get("risk", "caution")
+        kind = str(it.get("kind", ""))
+        if r == "protected" or kind == "duplicate":
+            continue
+        if r != "caution" and kind != "stale":
+            continue
+        raw_p = str(it.get("path", "")).strip()
+        if not raw_p:
+            continue
+        np = os.path.normcase(os.path.normpath(raw_p)).rstrip("\\/")
+        depth = len([seg for seg in np.replace("\\", "/").split("/") if seg])
+        cands.append((depth, np, max(0, int(it.get("bytes", 0)))))
+    cands.sort(key=lambda x: (x[0], len(x[1])))
+    accepted_prefixes: List[str] = []
+    total = 0
+    for _, np, b in cands:
+        covered = False
+        for pref in accepted_prefixes:
+            if np == pref or np.startswith(pref + "/") or np.startswith(pref + "\\"):
+                covered = True
+                break
+        if not covered:
+            accepted_prefixes.append(np)
+            total += b
+    return total
+
+
 def _recalculate_summary(data: Dict[str, Any]) -> None:
-    """仅基于真实互斥项（不改动真实 bytes）重新汇总风险与残留统计。"""
+    """仅基于真实互斥项（不改动真实 bytes）重新汇总风险、残留与去重叠净计统计。"""
     summary = data.setdefault("summary", {})
     master = data.get("master_table")
     items = master if isinstance(master, list) else data.get("cleanup_items", [])
@@ -106,6 +140,7 @@ def _recalculate_summary(data: Dict[str, Any]) -> None:
         summary["scanned_bytes"] = safe_b + caution_b + protected_b
         summary["safe_cleanable_bytes"] = safe_b
         summary["caution_cleanable_bytes"] = caution_b
+        summary["deduped_caution_bytes"] = _compute_deduped_caution_bytes(items)
         summary["protected_bytes"] = protected_b
         summary["safe_count"] = safe_c
         summary["caution_count"] = caution_c
@@ -124,6 +159,9 @@ def _recalculate_summary(data: Dict[str, Any]) -> None:
             int(g.get("reclaimable_bytes", 0)) for g in dups if isinstance(g, dict)
         )
         summary["duplicate_group_count"] = len(dups)
+        auto_dups = [g for g in dups if isinstance(g, dict) and g.get("auto_cleanable") is True]
+        summary["auto_cleanable_bytes"] = sum(int(g.get("reclaimable_bytes", 0)) for g in auto_dups)
+        summary["auto_cleanable_count"] = len(auto_dups)
 
 
 def merge_ai_insights(data: Dict[str, Any], insights: Dict[str, Any]) -> Dict[str, Any]:
@@ -263,6 +301,8 @@ def merge_ai_insights(data: Dict[str, Any], insights: Dict[str, Any]) -> Dict[st
                     orph["reason"] = str(vd["reason"])
                 if vd.get("action_tip"):
                     orph["action_tip"] = str(vd["action_tip"])
+                if vd.get("idle_label"):
+                    orph["idle_label"] = str(vd["idle_label"])
                 kept_orphans.append(orph)
                 orphan_note_updates[oid] = {
                     "name": f"疑似残留：{orph['app_name']}",
@@ -339,8 +379,11 @@ def merge_ai_insights(data: Dict[str, Any], insights: Dict[str, Any]) -> Dict[st
                 impact_label = f"预计可释放 {_fmt_bytes(impact_bytes, unit_base)}" if impact_bytes > 0 else "提升整洁度与长期性能"
             steps_raw = raw.get("steps", [])
             steps = [str(s).strip() for s in steps_raw if str(s).strip()] if isinstance(steps_raw, list) else []
+            src_raw = raw.get("source_ids", [])
+            source_ids = [str(s).strip() for s in src_raw if str(s).strip()] if isinstance(src_raw, list) else []
+            metric_basis = str(raw.get("metric_basis", "")).strip()
             pid = str(raw.get("id") or f"ai_opt_{idx + 1}").strip()
-            normalized_new.append({
+            plan_entry: Dict[str, Any] = {
                 "id": pid,
                 "area": area,
                 "title": title,
@@ -349,7 +392,12 @@ def merge_ai_insights(data: Dict[str, Any], insights: Dict[str, Any]) -> Dict[st
                 "priority": priority,
                 "description": str(raw.get("description", "")).strip(),
                 "steps": steps,
-            })
+            }
+            if source_ids:
+                plan_entry["source_ids"] = source_ids
+            if metric_basis:
+                plan_entry["metric_basis"] = metric_basis
+            normalized_new.append(plan_entry)
 
         if normalized_new:
             if insights.get("replace_optimization_plan"):

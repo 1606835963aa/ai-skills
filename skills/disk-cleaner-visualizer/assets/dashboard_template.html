@@ -537,10 +537,35 @@
     background: var(--safe-bg);
     color: var(--safe);
   }
+  .drive-badge.partial {
+    background: var(--caution-bg);
+    color: var(--caution);
+  }
   .drive-badge.no {
     background: var(--surface-inset);
     color: var(--ink-tertiary);
   }
+
+  /* Incomplete Scan Banner */
+  .incomplete-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+    padding: 12px 16px;
+    border-radius: var(--radius-lg);
+    background: var(--caution-bg);
+    border: 1px solid var(--caution-border);
+    color: var(--caution-ink);
+    font-size: 13px;
+    line-height: 1.5;
+    margin-bottom: 16px;
+  }
+  .incomplete-banner svg {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--caution);
+  }
+  .incomplete-banner strong { font-weight: 700; }
   .drive-track {
     height: 5px;
     border-radius: 999px;
@@ -657,6 +682,13 @@
     font-size: 11px;
     color: var(--ink-tertiary);
     margin-top: 2px;
+  }
+  .risk-mini-net {
+    font-size: 10.5px;
+    color: var(--caution);
+    margin-top: 3px;
+    line-height: 1.3;
+    font-weight: 600;
   }
 
   /* Slim Diagnosis Strip */
@@ -1448,6 +1480,22 @@
   }
   .copy-role.keep { background: var(--accent-bg); color: var(--accent); }
   .copy-role.redundant { background: var(--caution-bg); color: var(--caution); }
+  .copy-role.neutral { background: var(--surface-inset); color: var(--ink-secondary); }
+  .dup-warn-tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--caution-bg);
+    color: var(--caution-ink);
+    border: 1px solid var(--caution-border);
+    white-space: nowrap;
+  }
+  .dup-warn-tag.muted {
+    background: var(--surface-inset);
+    color: var(--ink-secondary);
+    border-color: var(--border);
+  }
 
   /* Optimization Plan Cards */
   .plan-grid {
@@ -1737,6 +1785,9 @@
     </div>
   </header>
 
+  <!-- Incomplete Scan Banner (shown only when timed_out or any drive is partial_timeout) -->
+  <div class="incomplete-banner" id="incomplete-banner" style="display:none;" role="status"></div>
+
   <!-- Screen 1: Bento Hero -->
   <section class="bento-hero" aria-label="空间核心概览">
     <!-- Left Bento Card (62%) -->
@@ -1779,10 +1830,11 @@
           <div class="risk-mini-val num" id="stat-safe-val">—</div>
           <div class="risk-mini-cnt num" id="stat-safe-cnt">0 项</div>
         </button>
-        <button class="risk-mini caution" type="button" data-jump-tab="caution">
+        <button class="risk-mini caution" type="button" data-jump-tab="caution" id="stat-caution-btn">
           <div class="risk-mini-head"><span class="risk-dot caution"></span>确认后清</div>
           <div class="risk-mini-val num" id="stat-caution-val">—</div>
           <div class="risk-mini-cnt num" id="stat-caution-cnt">0 项</div>
+          <div class="risk-mini-net num" id="stat-caution-net" style="display:none;"></div>
         </button>
         <button class="risk-mini protected" type="button" data-jump-tab="protected">
           <div class="risk-mini-head"><span class="risk-dot protected"></span>系统保护</div>
@@ -1919,26 +1971,55 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
 
   const UNIT_BASE = Number(META.unit_base) === 1024 ? 1024 : 1000;
 
+  /* Orphan lookup map for idle_label / last_modified_days / confidence */
+  const ORPHAN_META_BY_ID = new Map();
+  const ORPHAN_META_BY_PATH = new Map();
+  ORPHAN_APPS.forEach(o => {
+    if (o && o.id) ORPHAN_META_BY_ID.set(o.id, o);
+    if (o && o.path) ORPHAN_META_BY_PATH.set(String(o.path).toLowerCase(), o);
+  });
+
+  function resolveOrphanIdleText(obj) {
+    if (!obj) return "";
+    if (obj.idle_label) return String(obj.idle_label);
+    const lmd = obj.last_modified_days != null ? Number(obj.last_modified_days) : (obj.days_old != null ? Number(obj.days_old) : null);
+    if (lmd != null && !isNaN(lmd) && lmd >= 0) return "已闲置 " + lmd + " 天";
+    if (obj.confidence === "high") return "较久未动 · 疑似残留";
+    if (obj.confidence === "medium") return "近期变动较少 · 请核对";
+    return "";
+  }
+
   /* Normalize Master Table + orphan fallback (no double counting) */
-  const MASTER_ROWS = RAW_MASTER.map((row, idx) => ({
-    id: row.id || ("row_" + idx),
-    name: row.name || "未命名项目",
-    path: row.path || "",
-    drive: row.drive || "",
-    bytes: Number(row.bytes) || 0,
-    file_count: Number(row.file_count) || 0,
-    category: row.category || "other",
-    category_name: row.category_name || "其他",
-    kind: row.kind || "caution_dir",
-    kind_label: row.kind_label || "",
-    risk: (row.risk === "safe" || row.risk === "caution" || row.risk === "protected") ? row.risk : "caution",
-    risk_label: row.risk_label || (row.risk === "safe" ? "放心清理" : row.risk === "protected" ? "系统保护" : "确认后清"),
-    reason: row.reason || "",
-    action_tip: row.action_tip || "",
-    days_old: (row.days_old === 0 || Number(row.days_old) > 0) ? Number(row.days_old) : null,
-    open_cmd: row.open_cmd || "",
-    sub_items: Array.isArray(row.sub_items) ? row.sub_items : []
-  }));
+  const MASTER_ROWS = RAW_MASTER.map((row, idx) => {
+    const oMeta = ORPHAN_META_BY_ID.get(row.id) || (row.path ? ORPHAN_META_BY_PATH.get(String(row.path).toLowerCase()) : null);
+    const idleLabel = row.idle_label || (oMeta && oMeta.idle_label) || "";
+    const lastModDays = row.last_modified_days != null
+      ? Number(row.last_modified_days)
+      : ((oMeta && oMeta.last_modified_days != null) ? Number(oMeta.last_modified_days) : null);
+    const confidence = row.confidence || (oMeta && oMeta.confidence) || "";
+    return {
+      id: row.id || ("row_" + idx),
+      name: row.name || "未命名项目",
+      path: row.path || "",
+      drive: row.drive || "",
+      bytes: Number(row.bytes) || 0,
+      file_count: Number(row.file_count) || 0,
+      category: row.category || "other",
+      category_name: row.category_name || "其他",
+      kind: row.kind || "caution_dir",
+      kind_label: row.kind_label || "",
+      risk: (row.risk === "safe" || row.risk === "caution" || row.risk === "protected") ? row.risk : "caution",
+      risk_label: row.risk_label || (row.risk === "safe" ? "放心清理" : row.risk === "protected" ? "系统保护" : "确认后清"),
+      reason: row.reason || "",
+      action_tip: row.action_tip || "",
+      days_old: (row.days_old === 0 || Number(row.days_old) > 0) ? Number(row.days_old) : null,
+      idle_label: idleLabel,
+      last_modified_days: lastModDays,
+      confidence: confidence,
+      open_cmd: row.open_cmd || "",
+      sub_items: Array.isArray(row.sub_items) ? row.sub_items : []
+    };
+  });
 
   const existingIds = new Set(MASTER_ROWS.map(r => r.id));
   const existingPaths = new Set(MASTER_ROWS.map(r => (r.path || "").toLowerCase()).filter(Boolean));
@@ -1955,12 +2036,15 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
       category: "orphan",
       category_name: "软件残留",
       kind: "orphan",
-      kind_label: "卸载残留",
+      kind_label: "疑似残留",
       risk: "caution",
       risk_label: "确认后清",
       reason: o.reason || "疑似已卸载软件遗留的数据或缓存目录",
       action_tip: o.action_tip || "确认电脑中已不再使用该软件后，可手动移入回收站",
-      days_old: null,
+      days_old: o.last_modified_days != null ? Number(o.last_modified_days) : null,
+      idle_label: o.idle_label || "",
+      last_modified_days: o.last_modified_days != null ? Number(o.last_modified_days) : null,
+      confidence: o.confidence || "",
       open_cmd: o.open_cmd || "",
       sub_items: []
     }));
@@ -2186,6 +2270,24 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
     /* Apple Segmented Storage Bar */
     renderAppleStorageBar(total, used);
 
+    /* Incomplete Scan Banner */
+    const partialDrives = DISKS.filter(d => d.scan_status === "partial_timeout");
+    const bannerEl = document.getElementById("incomplete-banner");
+    if (bannerEl) {
+      if (META.timed_out === true || partialDrives.length > 0) {
+        const names = partialDrives.map(d => d.label && d.label !== d.mount ? (d.label + " (" + d.mount + ")") : (d.mount || d.label || "磁盘"));
+        const msg = names.length > 0
+          ? ("<strong>部分磁盘未扫描完整：</strong>" + esc(names.join("、")) + " 达到扫描时限后仅完成部分统计，实际空间占用可能高于当前显示结果。建议单独对上述磁盘重新执行无超时扫描。")
+          : "<strong>本次扫描已达到时限：</strong>部分深层目录未能完全遍历，当前统计数据为已扫范围的部分结果。";
+        bannerEl.innerHTML =
+          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>' +
+          "<div>" + msg + "</div>";
+        bannerEl.style.display = "flex";
+      } else {
+        bannerEl.style.display = "none";
+      }
+    }
+
     /* Compact Multi-drive Strip */
     const strip = document.getElementById("drives-strip");
     if (DISKS.length > 0) {
@@ -2193,12 +2295,25 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
         const pct = Number(d.used_percent) || (d.total_bytes ? (d.used_bytes / d.total_bytes) * 100 : 0);
         const fillCls = pct >= 90 ? "danger" : pct >= 80 ? "warn" : "";
         const label = d.label && d.label !== d.mount ? (d.label + " (" + d.mount + ")") : (d.mount || d.label || "磁盘");
-        const scanned = d.scanned !== false;
+        const st = d.scan_status || "";
+        let badgeCls, badgeText, cardCls;
+        if (st === "complete") {
+          badgeCls = "yes"; badgeText = "完整"; cardCls = "scanned";
+        } else if (st === "partial_timeout") {
+          badgeCls = "partial"; badgeText = "部分扫描"; cardCls = "scanned";
+        } else if (st === "not_selected") {
+          badgeCls = "no"; badgeText = "未选"; cardCls = "unscanned";
+        } else {
+          const scanned = d.scanned !== false;
+          badgeCls = scanned ? "yes" : "no";
+          badgeText = scanned ? "已扫描" : "未扫描";
+          cardCls = scanned ? "scanned" : "unscanned";
+        }
         return (
-          '<div class="drive-pill-card ' + (scanned ? "scanned" : "unscanned") + '">' +
+          '<div class="drive-pill-card ' + cardCls + '">' +
             '<div class="drive-top">' +
               '<span class="drive-name" title="' + esc(label) + '">' + esc(label) + "</span>" +
-              '<span class="drive-badge ' + (scanned ? "yes" : "no") + '">' + (scanned ? "已扫描" : "未扫描") + "</span>" +
+              '<span class="drive-badge ' + badgeCls + '">' + badgeText + "</span>" +
             "</div>" +
             '<div class="drive-track"><div class="drive-fill ' + fillCls + '" style="width:' + Math.min(100, Math.max(2, pct)).toFixed(1) + '%"></div></div>' +
             '<div class="drive-meta num">' +
@@ -2246,6 +2361,18 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
     document.getElementById("stat-safe-cnt").textContent = safeCount + " 项";
     document.getElementById("stat-caution-val").textContent = formatBytes(cautionBytes, 1);
     document.getElementById("stat-caution-cnt").textContent = cautionCount + " 项";
+    const dedupedCaution = SUMMARY.deduped_caution_bytes != null ? Number(SUMMARY.deduped_caution_bytes) : null;
+    const cautionNetEl = document.getElementById("stat-caution-net");
+    const cautionBtnEl = document.getElementById("stat-caution-btn");
+    if (cautionNetEl && dedupedCaution != null && dedupedCaution > 0 && Math.abs(dedupedCaution - cautionBytes) >= 1024 * 1024) {
+      cautionNetEl.textContent = "去重叠净计约 " + formatBytes(dedupedCaution, 1);
+      cautionNetEl.style.display = "block";
+      if (cautionBtnEl) {
+        cautionBtnEl.title = "部分大文件/吃灰文件位于已统计的目录内部，去路径重叠后的净体积约 " + formatBytes(dedupedCaution, 1) + "，不可简单累加。";
+      }
+    } else if (cautionNetEl) {
+      cautionNetEl.style.display = "none";
+    }
     document.getElementById("stat-protected-val").textContent = formatBytes(protectedBytes, 1);
     document.getElementById("stat-protected-cnt").textContent = protectedCount + " 项";
 
@@ -2730,10 +2857,11 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
       const pathKey = r.path ? registerCopy(r.path, "路径") : "";
       const cmdKey = r.open_cmd ? registerCopy(r.open_cmd, "打开文件夹命令") : "";
 
+      const orphanIdle = r.kind === "orphan" ? resolveOrphanIdleText(r) : "";
       const kindBadge = r.kind === "orphan"
-        ? '<span class="micro-tag orphan">' + esc(r.kind_label || "软件残留") + "</span>"
+        ? ('<span class="micro-tag orphan">' + esc(orphanIdle || "疑似残留 · 请核对") + "</span>")
         : (r.kind === "duplicate" ? '<span class="micro-tag">重复副本</span>' : "");
-      const staleBadge = (r.days_old != null && r.days_old >= 90)
+      const staleBadge = (r.kind !== "orphan" && r.days_old != null && r.days_old >= 90)
         ? '<span class="micro-tag stale">闲置 ' + r.days_old + " 天</span>"
         : "";
       const driveBadge = (multiDrive && r.drive)
@@ -2819,9 +2947,13 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
     }
 
     const totalReclaim = groups.reduce((s, g) => s + (Number(g.reclaimable_bytes) || 0), 0);
+    const autoCleanableBytes = SUMMARY.auto_cleanable_bytes != null ? Number(SUMMARY.auto_cleanable_bytes) : null;
+    const autoNote = (autoCleanableBytes != null && autoCleanableBytes < totalReclaim)
+      ? ("（其中可直接清理 " + formatBytes(autoCleanableBytes) + "，其余含程序文件或同时间副本需人工核对）")
+      : "，每组保留 1 份即可";
     let html =
       '<div class="dup-banner">' +
-        '<span>共发现 <strong class="num">' + groups.length + "</strong> 组内容完全一致的重复文件（SHA-256 指纹校验），每组保留 1 份即可</span>" +
+        '<span>共发现 <strong class="num">' + groups.length + "</strong> 组内容完全一致的重复文件（SHA-256 指纹校验）" + autoNote + "</span>" +
         '<strong class="num">可回收 ' + formatBytes(totalReclaim) + "</strong>" +
       '</div><div class="dup-grid">';
 
@@ -2829,10 +2961,23 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
       const gid = g.id || ("dup_" + idx);
       const checked = state.selectedIds.has(gid);
       const files = (Array.isArray(g.files) ? g.files : []).slice();
+      const isSameMtime = g.same_mtime === true;
+      const isAutoCleanable = g.auto_cleanable !== false;
+      const skipReason = String(g.skip_auto_reason || "");
+
+      let warnBadge = "";
+      if (skipReason === "runtime_file") {
+        warnBadge = '<span class="dup-warn-tag muted">程序运行文件 · 不进一键清理</span>';
+      } else if (isSameMtime || skipReason === "same_mtime") {
+        warnBadge = '<span class="dup-warn-tag">时间相同 · 需人工核对</span>';
+      } else if (!isAutoCleanable) {
+        warnBadge = '<span class="dup-warn-tag muted">需人工核对 · 不进一键清理</span>';
+      }
+
       /* Identify newest (smallest days_old or latest modified) & oldest copy */
       let keepIdx = 0;
       let oldestIdx = -1;
-      if (files.length > 1) {
+      if (!isSameMtime && files.length > 1) {
         let bestAge = Infinity;
         let worstAge = -1;
         let hasDays = files.some(f => f.days_old != null);
@@ -2860,6 +3005,7 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
             '<div class="dup-head-left">' +
               '<input class="cb-input" type="checkbox" data-toggle-id="' + esc(gid) + '"' + (checked ? " checked" : "") + ' aria-label="勾选重复组 ' + esc(g.file_name) + '" />' +
               '<span class="dup-fname">' + esc(g.file_name || "未命名文件") + "</span>" +
+              warnBadge +
             "</div>" +
             '<div class="dup-stats num">' +
               '<span class="micro-tag">共 ' + (g.copies || files.length) + " 份</span>" +
@@ -2870,9 +3016,12 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
           '<div class="dup-copies">';
 
       files.forEach((f, fi) => {
-        const isKeep = fi === keepIdx;
-        const isOldest = fi === oldestIdx;
-        const roleLabel = isKeep ? "建议保留 · 最新" : (isOldest ? "最旧副本 · 可清理" : "可清理副本");
+        const isKeep = !isSameMtime && fi === keepIdx;
+        const isOldest = !isSameMtime && fi === oldestIdx;
+        const roleCls = isSameMtime ? "neutral" : (isKeep ? "keep" : "redundant");
+        const roleLabel = isSameMtime
+          ? "修改时间相同 · 请人工确认"
+          : (isKeep ? "建议保留 · 最新" : (isOldest ? "最旧副本 · 可清理" : "可清理副本"));
         const pKey = f.path ? registerCopy(f.path, "文件路径") : "";
         const cKey = f.open_cmd ? registerCopy(f.open_cmd, "打开文件夹命令") : "";
         html +=
@@ -2880,7 +3029,7 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
             '<div style="min-width:0;flex:1;">' +
               '<div class="dup-copy-path mono">' + esc(f.path || "") + "</div>" +
               '<div class="dup-copy-sub">' +
-                '<span class="copy-role ' + (isKeep ? "keep" : "redundant") + '">' + roleLabel + "</span>" +
+                '<span class="copy-role ' + roleCls + '">' + roleLabel + "</span>" +
                 (f.drive ? "<span>所在盘：" + esc(f.drive) + "</span>" : "") +
                 (f.modified ? "<span>修改于 " + esc(f.modified) + "</span>" : "") +
                 (f.days_old != null ? '<span class="num">已 ' + f.days_old + " 天未动</span>" : "") +

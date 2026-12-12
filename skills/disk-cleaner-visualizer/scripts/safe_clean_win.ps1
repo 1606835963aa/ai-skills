@@ -20,6 +20,8 @@ param(
     [string]$Paths = "",
     [ValidateSet("trash", "permanent")]
     [string]$Mode = "trash",
+    [switch]$AllowOverflowPermanent,
+    [switch]$AllowProtectedUserDir,
     [switch]$DryRun,
     [switch]$Yes,
     [string]$JsonOut = ""
@@ -39,6 +41,119 @@ $IsDryRun = $DryRun.IsPresent -or (-not $Yes.IsPresent)
 try {
     Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
 } catch {}
+
+# 加载 Win32 GetVolumeNameForVolumeMountPointW 用于精确查询各盘回收站容量上限 (MaxCapacity)
+$script:HasVolGuidHelper = $false
+if (-not ([System.Management.Automation.PSTypeName]'DiskCleanerV3.VolGuidHelper').Type) {
+    $VolGuidCs = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace DiskCleanerV3 {
+    public static class VolGuidHelper {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetVolumeNameForVolumeMountPointW(string lpszVolumeMountPoint, StringBuilder lpszVolumeName, uint cchBufferLength);
+
+        public static string GetVolumeGuid(string mountPoint) {
+            if (string.IsNullOrEmpty(mountPoint)) return "";
+            string mp = mountPoint.TrimEnd('\\') + "\\";
+            StringBuilder sb = new StringBuilder(100);
+            if (GetVolumeNameForVolumeMountPointW(mp, sb, (uint)sb.Capacity)) {
+                string raw = sb.ToString();
+                int idx1 = raw.IndexOf('{');
+                int idx2 = raw.IndexOf('}');
+                if (idx1 >= 0 && idx2 > idx1) {
+                    return raw.Substring(idx1, idx2 - idx1 + 1);
+                }
+            }
+            return "";
+        }
+    }
+}
+'@
+    try {
+        Add-Type -TypeDefinition $VolGuidCs -Language CSharp -ErrorAction Stop
+        $script:HasVolGuidHelper = $true
+    } catch {
+        $script:HasVolGuidHelper = $false
+    }
+} else {
+    $script:HasVolGuidHelper = $true
+}
+
+$RecycleCapCache = @{}
+function Get-VolumeRecycleBinCap([string]$drvMount) {
+    if ($RecycleCapCache.ContainsKey($drvMount)) { return $RecycleCapCache[$drvMount] }
+    $volGuid = ""
+    if ($script:HasVolGuidHelper) {
+        try { $volGuid = [DiskCleanerV3.VolGuidHelper]::GetVolumeGuid($drvMount) } catch {}
+    }
+    if ([string]::IsNullOrEmpty($volGuid)) {
+        try {
+            $wmiVol = Get-WmiObject -Class Win32_Volume -Filter ("DriveLetter='{0}'" -f $drvMount.Substring(0, 2)) -ErrorAction SilentlyContinue
+            if ($null -ne $wmiVol -and -not [string]::IsNullOrEmpty($wmiVol.DeviceID)) {
+                $m = [regex]::Match($wmiVol.DeviceID, '\{[0-9A-Fa-f\-]+\}')
+                if ($m.Success) { $volGuid = $m.Value }
+            }
+        } catch {}
+    }
+
+    if (-not [string]::IsNullOrEmpty($volGuid)) {
+        $regKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\$volGuid"
+        if (Test-Path -LiteralPath $regKey) {
+            try {
+                $props = Get-ItemProperty -LiteralPath $regKey -ErrorAction Stop
+                if ($props.PSObject.Properties["NukeOnDelete"] -and [int]$props.NukeOnDelete -eq 1) {
+                    $resCap = @{ cap_bytes = [int64]0; estimated = $false; nuke_on_delete = $true }
+                    $RecycleCapCache[$drvMount] = $resCap
+                    return $resCap
+                }
+                if ($props.PSObject.Properties["MaxCapacity"] -and [int64]$props.MaxCapacity -gt 0) {
+                    $capB = [int64]$props.MaxCapacity * 1024L * 1024L
+                    $resCap = @{ cap_bytes = $capB; estimated = $false; nuke_on_delete = $false }
+                    $RecycleCapCache[$drvMount] = $resCap
+                    return $resCap
+                }
+            } catch {}
+        }
+    }
+
+    # 保守兜底：按该卷总容量的 5% 估算回收站上限，并明确标记 estimated=$true
+    [int64]$estCap = 4L * 1024L * 1024L * 1024L
+    try {
+        $di = New-Object System.IO.DriveInfo($drvMount)
+        if ($di.IsReady -and $di.TotalSize -gt 0) {
+            $estCap = [int64]([double]$di.TotalSize * 0.05)
+        }
+    } catch {}
+    $fallbackCap = @{ cap_bytes = $estCap; estimated = $true; nuke_on_delete = $false }
+    $RecycleCapCache[$drvMount] = $fallbackCap
+    return $fallbackCap
+}
+
+function Classify-FailureReason([string]$errMsg, [string]$targetPath) {
+    $lo = if ([string]::IsNullOrEmpty($errMsg)) { "" } else { $errMsg.ToLower() }
+    if ($targetPath.Length -ge 255 -or $lo.Contains("too long") -or $lo.Contains("path length") -or $lo.Contains("路径")) {
+        return @{
+            category     = "path_too_long"
+            reason       = "路径超过 Windows 传统长度限制，无法直接移入回收站。"
+            retry_action = "请先缩短上层文件夹名称，或在资源管理器中手动定位处理。"
+        }
+    }
+    if ($lo.Contains("access") -or $lo.Contains("denied") -or $lo.Contains("unauthorized") -or $lo.Contains("拒绝访问") -or $lo.Contains("权限")) {
+        return @{
+            category     = "access_denied"
+            reason       = "位于系统保护目录或缺少管理员权限，操作被系统拒绝。"
+            retry_action = "请右键以「管理员身份运行」终端后重新执行清理。"
+        }
+    }
+    return @{
+        category     = "file_in_use"
+        reason       = if (-not [string]::IsNullOrWhiteSpace($errMsg)) { $errMsg } else { "文件正被后台程序占用，无法移动。" }
+        retry_action = "请先彻底退出占用该文件的软件（如浏览器、剪辑软件或聊天工具）后重试。"
+    }
+}
 
 $SysDrive = "C:\"
 if (-not [string]::IsNullOrEmpty($env:SystemDrive)) {
@@ -167,13 +282,15 @@ foreach ($wc in @(
     if (-not [string]::IsNullOrEmpty($np)) { [void]$AllowedWindowsCaches.Add($np) }
 }
 
-# 禁止整目录或内部直接删除的绝对禁区前缀
+# 禁止整目录或内部任意子目录直接删除的绝对禁区前缀（封堵子目录绕过）
 $ForbiddenSubtreeRoots = @(
-    @{ path = (Get-NormPath (Join-Path $SysDrive "Program Files")); msg = "系统软件安装目录 (Program Files) 严禁直接删除，请通过「设置 -> 应用」卸载。" },
-    @{ path = (Get-NormPath (Join-Path $SysDrive "Program Files (x86)")); msg = "32位软件安装目录 (Program Files x86) 严禁直接删除，请通过「设置 -> 应用」卸载。" },
+    @{ path = (Get-NormPath (Join-Path $SysDrive "Program Files")); msg = "系统软件安装目录 (Program Files) 及其子目录严禁直接删除，请通过「设置 -> 应用」卸载。" },
+    @{ path = (Get-NormPath (Join-Path $SysDrive "Program Files (x86)")); msg = "32位软件安装目录 (Program Files x86) 及其子目录严禁直接删除，请通过「设置 -> 应用」卸载。" },
     @{ path = (Get-NormPath (Join-Path $SysDrive "Recovery")); msg = "Windows 系统恢复分区目录严禁删除。" },
     @{ path = (Get-NormPath (Join-Path $SysDrive "Boot")); msg = "Windows 系统引导目录严禁删除。" },
     @{ path = (Get-NormPath (Join-Path $SysDrive "EFI")); msg = "系统 EFI 引导目录严禁删除。" },
+    @{ path = (Get-NormPath (Join-Path $HomeDir "Documents")); msg = "个人文档目录 (Documents) 及其子目录受硬编码保护，严禁直接删除！" },
+    @{ path = (Get-NormPath (Join-Path $HomeDir "Pictures")); msg = "个人图片目录 (Pictures) 及其子目录受硬编码保护，严禁直接删除！" },
     @{ path = (Get-NormPath (Join-Path $HomeDir "Documents\WeChat Files")); msg = "微信数据根目录受保护，严禁直接删除文件夹！请打开微信 -> 设置 -> 存储空间管理清理。" },
     @{ path = (Get-NormPath (Join-Path $HomeDir "Documents\xwechat_files")); msg = "新版微信 4.0 数据根目录受保护，严禁直接删除！请在微信设置 -> 存储空间中清理。" },
     @{ path = (Get-NormPath (Join-Path $HomeDir "Documents\Tencent Files")); msg = "QQ 数据根目录受保护，严禁直接删除！请打开 QQ -> 设置 -> 存储管理清理。" },
@@ -209,46 +326,43 @@ foreach ($cp in @(
 
 function Test-ProtectedGuardrail([string]$rawPath, [string]$scanRisk = "") {
     if ([string]::IsNullOrWhiteSpace($rawPath)) {
-        return @{ blocked = $true; reason = "路径为空，拒绝执行。" }
+        return @{ blocked = $true; reason = "路径为空，拒绝执行。"; unlocked_user_protected = $false }
     }
     $np = Get-NormPath $rawPath
 
-    # 1. 拒绝扫描报告中标记为 protected 的项
-    if ($scanRisk.Equals("protected", [System.StringComparison]::OrdinalIgnoreCase) -or $ScanProtectedPaths.Contains($np)) {
-        return @{ blocked = $true; reason = "该路径在扫描报告中属于「🔴 千万别动」系统保护项，安全围栏已强制拦截。" }
-    }
+    # --- 硬编码绝对红线（即使传 -AllowProtectedUserDir 也绝不解锁！） ---
 
-    # 2. 拒绝任意磁盘根目录 (C:\, D:\, E:\...) 或 UNC 根路径
+    # 1. 拒绝任意磁盘根目录 (C:\, D:\, E:\...) 或 UNC 根路径
     if ($np -match '^[A-Za-z]:\\?$' -or $np.StartsWith("\\")) {
-        return @{ blocked = $true; reason = "严禁对磁盘根目录或网络共享根路径执行删除操作。" }
+        return @{ blocked = $true; reason = "严禁对磁盘根目录或网络共享根路径执行删除操作。"; unlocked_user_protected = $false }
     }
 
-    # 3. 拒绝关键系统隐藏文件 (hiberfil.sys / pagefile.sys / swapfile.sys / bootmgr)
+    # 2. 拒绝关键系统隐藏文件 (hiberfil.sys / pagefile.sys / swapfile.sys / bootmgr)
     $leafName = ""
     try { $leafName = [System.IO.Path]::GetFileName($np).ToLower() } catch {}
     if ($leafName -in @("hiberfil.sys", "pagefile.sys", "swapfile.sys", "bootmgr", "ntldr")) {
         if ($leafName -eq "hiberfil.sys") {
-            return @{ blocked = $true; reason = "hiberfil.sys 为系统休眠镜像，严禁直接删除！如需释放请用管理员终端运行 powercfg -h off。" }
+            return @{ blocked = $true; reason = "hiberfil.sys 为系统休眠镜像，严禁直接删除！如需释放请用管理员终端运行 powercfg -h off。"; unlocked_user_protected = $false }
         }
-        return @{ blocked = $true; reason = "系统核心引导/虚拟内存文件 ($leafName) 严禁直接删除。" }
+        return @{ blocked = $true; reason = "系统核心引导/虚拟内存文件 ($leafName) 严禁直接删除。"; unlocked_user_protected = $false }
     }
 
-    # 4. 拒绝 System Volume Information
+    # 3. 拒绝 System Volume Information
     if ($np.IndexOf("System Volume Information", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        return @{ blocked = $true; reason = "System Volume Information 为系统卷保护目录，严禁操作。" }
+        return @{ blocked = $true; reason = "System Volume Information 为系统卷保护目录，严禁操作。"; unlocked_user_protected = $false }
     }
 
-    # 5. 拒绝精确受保护的根目录（用户主目录、Documents/Desktop/Downloads/Pictures 根目录、AppData 根目录等）
+    # 4. 拒绝精确受保护的根目录（用户主目录、Desktop/Downloads/AppData 根目录等）
     if ($ExactProtectedRoots.Contains($np)) {
-        return @{ blocked = $true; reason = "用户核心目录根路径 ($np) 受硬编码保护，严禁整目录删除（仅允许通过 -Paths 删除您明确指定的单个文件）。" }
+        return @{ blocked = $true; reason = "用户核心目录根路径 ($np) 受硬编码保护，严禁整目录删除（仅允许通过 -Paths 删除您明确指定的单个文件）。"; unlocked_user_protected = $false }
     }
 
-    # 6. 拒绝任意盘符上的 WeChat Files / xwechat_files / Tencent Files 聊天数据根目录
+    # 5. 拒绝任意盘符上的 WeChat Files / xwechat_files / Tencent Files 聊天数据目录及其所有子目录
     if ($np -match '(?i)\\(WeChat Files|xwechat_files|Tencent Files)(\\|$)') {
-        return @{ blocked = $true; reason = "微信/QQ 聊天数据目录受硬编码保护，严禁直接删文件夹！请打开微信/QQ -> 设置 -> 存储空间管理安全清理。" }
+        return @{ blocked = $true; reason = "微信/QQ 聊天数据目录及其子目录受硬编码保护，严禁直接删文件夹！请打开微信/QQ -> 设置 -> 存储空间管理安全清理。"; unlocked_user_protected = $false }
     }
 
-    # 7. 拒绝 C:\Windows 及其子目录（明确列出的 3 个系统临时/更新缓存白名单除外）
+    # 6. 拒绝 C:\Windows 及其子目录（明确列出的 3 个系统临时/更新缓存白名单除外）
     if ($np.Equals($WinDirNorm, [System.StringComparison]::OrdinalIgnoreCase) -or $np.StartsWith(($WinDirNorm + "\"), [System.StringComparison]::OrdinalIgnoreCase)) {
         $isAllowedWinCache = $false
         foreach ($aw in $AllowedWindowsCaches) {
@@ -258,37 +372,61 @@ function Test-ProtectedGuardrail([string]$rawPath, [string]$scanRisk = "") {
             }
         }
         if (-not $isAllowedWinCache) {
-            return @{ blocked = $true; reason = "Windows 操作系统核心目录受硬编码保护，严禁删除。" }
+            return @{ blocked = $true; reason = "Windows 操作系统核心目录受硬编码保护，严禁删除。"; unlocked_user_protected = $false }
         }
     }
 
-    # 8. 拒绝 Program Files / 引导目录 / 聊天软件根目录等禁区子树
+    # 7. 拒绝 Program Files / Documents / Pictures / 引导目录 / 聊天软件根目录及其所有后代子目录
     foreach ($fb in $ForbiddenSubtreeRoots) {
         $fp = $fb.path
         if ([string]::IsNullOrEmpty($fp)) { continue }
         if ($np.Equals($fp, [System.StringComparison]::OrdinalIgnoreCase) -or $np.StartsWith(($fp + "\"), [System.StringComparison]::OrdinalIgnoreCase)) {
-            return @{ blocked = $true; reason = $fb.msg }
+            return @{ blocked = $true; reason = $fb.msg; unlocked_user_protected = $false }
         }
     }
 
-    # 9. 拒绝任何指向受保护目录的父级目录（防止删除父目录顺带删掉子保护目录）
+    # 8. 拒绝任何指向受保护目录的父级目录（防止删除父目录顺带删掉子保护目录）
     foreach ($pr in $ExactProtectedRoots) {
         if ($pr.StartsWith(($np + "\"), [System.StringComparison]::OrdinalIgnoreCase)) {
-            return @{ blocked = $true; reason = "该路径是受保护核心目录的上级父目录，安全围栏已强制拦截。" }
+            return @{ blocked = $true; reason = "该路径是受保护核心目录的上级父目录，安全围栏已强制拦截。"; unlocked_user_protected = $false }
         }
     }
 
-    # 10. 拒绝 ProgramData 下的系统组件子目录
+    # 9. 拒绝 ProgramData 下的系统组件子目录
     $pdNorm = Get-NormPath $ProgramDataDir
     if (-not [string]::IsNullOrEmpty($pdNorm) -and $np.StartsWith(($pdNorm + "\"), [System.StringComparison]::OrdinalIgnoreCase)) {
         $rel = $np.Substring($pdNorm.Length + 1)
         $firstSeg = ($rel -split '\\')[0].ToLower()
         if ($firstSeg -in @("microsoft", "windows", "package cache", "usoprivate", "usoshared", "intel", "amd", "nvidia", "nvidia corporation")) {
-            return @{ blocked = $true; reason = "ProgramData 下的系统/硬件核心目录受保护，严禁删除。" }
+            return @{ blocked = $true; reason = "ProgramData 下的系统/硬件核心目录受保护，严禁删除。"; unlocked_user_protected = $false }
         }
     }
 
-    return @{ blocked = $false; reason = "" }
+    # --- 扫描报告中标记为 protected 的用户目录（默认连同其所有子目录一并拦截，仅显式传 -AllowProtectedUserDir 解锁） ---
+    $isReportProtected = $scanRisk.Equals("protected", [System.StringComparison]::OrdinalIgnoreCase)
+    $matchedProtParent = ""
+    if (-not $isReportProtected) {
+        foreach ($sp in $ScanProtectedPaths) {
+            if ($np.Equals($sp, [System.StringComparison]::OrdinalIgnoreCase) -or $np.StartsWith(($sp + "\"), [System.StringComparison]::OrdinalIgnoreCase)) {
+                $isReportProtected = $true
+                $matchedProtParent = $sp
+                break
+            }
+        }
+    }
+    if ($isReportProtected) {
+        if ($AllowProtectedUserDir.IsPresent) {
+            return @{ blocked = $false; reason = ""; unlocked_user_protected = $true }
+        }
+        $pHint = if (-not [string]::IsNullOrEmpty($matchedProtParent)) { "（位于受保护目录 $matchedProtParent 之下）" } else { "" }
+        return @{
+            blocked = $true
+            reason = ("该路径{0}在扫描报告中属于「🔴 保护项」，默认连同其所有子目录一并拦截。如确认为您本人自建备份目录并需清理，请二次确认后显式加 -AllowProtectedUserDir。" -f $pHint)
+            unlocked_user_protected = $false
+        }
+    }
+
+    return @{ blocked = $false; reason = ""; unlocked_user_protected = $false }
 }
 
 # ==============================================================================
@@ -652,23 +790,29 @@ function Invoke-ClearDirectoryContents([string]$dirPath) {
 
 $Results = New-Object 'System.Collections.Generic.List[object]'
 $BlockedList = New-Object 'System.Collections.Generic.List[object]'
+$RetryList = New-Object 'System.Collections.Generic.List[object]'
 $AffectedDrives = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$DriveCumulativeTrashBytes = @{}
 
 [int64]$TotalFreedBytes = 0
+[int64]$TrashedBytes = 0
+[int64]$PermanentlyDeletedBytes = 0
 [int64]$TotalPlannedBytes = 0
 $MovedToRecycleCount = 0
 $EmptiedCount = 0
 $PermanentDeletedCount = 0
 $SkippedLockedCount = 0
 $BlockedCount = 0
+$BlockedOverflowCount = 0
 
 foreach ($cand in $Candidates) {
     $p = $cand.path
     $np = $cand.norm
     $drv = Get-DriveMount $p
     [void]$AffectedDrives.Add($drv)
+    if (-not $DriveCumulativeTrashBytes.ContainsKey($drv)) { $DriveCumulativeTrashBytes[$drv] = [int64]0 }
 
-    # 第一道门：硬编码安全围栏校验
+    # 第一道门：硬编码安全围栏 + 受保护子目录校验
     $guard = Test-ProtectedGuardrail $p $cand.risk
     if ($guard.blocked) {
         $BlockedCount++
@@ -700,28 +844,66 @@ foreach ($cand in $Candidates) {
     if ($isLeaf) { $isClearContents = $false }
 
     $preBytes = Get-PathSizeBytes $p
+
+    # 第三道门：Windows 回收站容量溢出守卫（-Mode trash 下无论 DryRun 还是 Yes 均检查）
+    $willOverflowPermanent = $false
+    if ($Mode -eq "trash" -and (-not $isRecycle) -and $preBytes -gt 0) {
+        $capInfo = Get-VolumeRecycleBinCap $drv
+        $capBytes = [int64]$capInfo.cap_bytes
+        $nextCumul = [int64]($DriveCumulativeTrashBytes[$drv] + $preBytes)
+        if ($capInfo.nuke_on_delete -or $preBytes -gt $capBytes -or $nextCumul -gt $capBytes) {
+            $estTag = if ($capInfo.estimated) { "（按卷容量 5% 估算）" } else { "" }
+            if (-not $AllowOverflowPermanent.IsPresent) {
+                $BlockedCount++
+                $BlockedOverflowCount++
+                $BlockedList.Add([ordered]@{
+                    id     = $cand.id
+                    name   = $cand.name
+                    path   = $p
+                    status = "blocked_recycle_overflow"
+                    reason = ("该项体积 {0}（本盘累计 {1}）超过 {2} 盘回收站上限 {3}{4}，Windows 会静默永久删除且无法从回收站撤回！已默认拦截。如确认无需恢复，请显式加 -AllowOverflowPermanent 或 -Mode permanent。" -f (Fmt-Size $preBytes), (Fmt-Size $nextCumul), $drv.Substring(0, 1), (Fmt-Size $capBytes), $estTag)
+                })
+                continue
+            } else {
+                $willOverflowPermanent = $true
+            }
+        } else {
+            $DriveCumulativeTrashBytes[$drv] = $nextCumul
+        }
+    }
+
     $TotalPlannedBytes += $preBytes
+    $isEffectivePermanent = ($Mode -eq "permanent") -or $willOverflowPermanent
 
     $actionName = if ($isRecycle) {
         "empty_recycle_bin"
     } elseif ($isClearContents) {
-        if ($Mode -eq "permanent") { "clear_contents_permanent" } else { "clear_contents_to_recycle" }
+        if ($isEffectivePermanent) { "clear_contents_permanent" } else { "clear_contents_to_recycle" }
     } else {
-        if ($Mode -eq "permanent") { "delete_permanent" } else { "move_to_recycle" }
+        if ($willOverflowPermanent) { "delete_overflow_permanent" }
+        elseif ($Mode -eq "permanent") { "delete_permanent" }
+        else { "move_to_recycle" }
     }
 
     # Dry-Run 预览模式：绝不触碰硬盘
     if ($IsDryRun) {
+        $previewNote = "预览模式：尚未执行删除（如需执行请加上 -Yes 参数）。"
+        if ($willOverflowPermanent) {
+            $previewNote = "⚠️预览（已授权超回收站上限永久删除）：此项超出回收站上限，执行后将永久删除且无法恢复。"
+        } elseif ($guard.unlocked_user_protected) {
+            $previewNote = "⚠️预览（已授权解锁用户保护目录 -AllowProtectedUserDir）：尚未执行删除。"
+        }
         $Results.Add([ordered]@{
-            id            = $cand.id
-            name          = $cand.name
-            path          = $p
-            action        = $actionName
-            status        = "dry_run"
-            planned_bytes = $preBytes
-            freed_bytes   = [int64]0
-            skipped_files = 0
-            note          = "预览模式：尚未执行删除（如需执行请加上 -Yes 参数）。"
+            id                         = $cand.id
+            name                       = $cand.name
+            path                       = $p
+            action                     = $actionName
+            status                     = "dry_run"
+            planned_bytes              = $preBytes
+            freed_bytes                = [int64]0
+            skipped_files              = 0
+            allowed_protected_user_dir = [bool]$guard.unlocked_user_protected
+            note                       = $previewNote
         })
         continue
     }
@@ -735,6 +917,7 @@ foreach ($cand in $Candidates) {
             $freed = [int64]([math]::Max(0L, ($preBytes - $postBytes)))
             if ($freed -eq 0 -and $preBytes -gt 0 -and $postBytes -lt $preBytes) { $freed = $preBytes }
             $TotalFreedBytes += $freed
+            $PermanentlyDeletedBytes += $freed
             $EmptiedCount++
             $Results.Add([ordered]@{
                 id            = $cand.id
@@ -745,23 +928,49 @@ foreach ($cand in $Candidates) {
                 planned_bytes = $preBytes
                 freed_bytes   = $freed
                 skipped_files = 0
-                note          = "已清空 $drvLetter 盘回收站。"
+                note          = "已清空 $drvLetter 盘回收站（永久释放）。"
             })
         } catch {
             $SkippedLockedCount++
+            $failInfo = Classify-FailureReason $_.Exception.Message $p
             $SkippedList.Add([ordered]@{
                 id     = $cand.id
                 name   = $cand.name
                 path   = $p
-                status = "error"
-                reason = ("清空回收站失败：{0}" -f $_.Exception.Message)
+                status = $failInfo.category
+                reason = $failInfo.reason
+            })
+            $RetryList.Add([ordered]@{
+                id           = $cand.id
+                name         = $cand.name
+                path         = $p
+                category     = $failInfo.category
+                reason       = $failInfo.reason
+                retry_action = $failInfo.retry_action
             })
         }
     } elseif ($isClearContents) {
         $clr = Invoke-ClearDirectoryContents $p
         $TotalFreedBytes += [int64]$clr.freed
+        if ($isEffectivePermanent) {
+            $PermanentlyDeletedBytes += [int64]$clr.freed
+            $PermanentDeletedCount++
+        } else {
+            $TrashedBytes += [int64]$clr.freed
+            $MovedToRecycleCount++
+        }
         $SkippedLockedCount += [int]$clr.skipped
-        if ($Mode -eq "permanent") { $PermanentDeletedCount++ } else { $MovedToRecycleCount++ }
+        if ($clr.skipped -gt 0) {
+            $failInfo = Classify-FailureReason "部分文件正被占用或权限不足" $p
+            $RetryList.Add([ordered]@{
+                id           = $cand.id
+                name         = $cand.name
+                path         = $p
+                category     = $failInfo.category
+                reason       = ("目录内有 {0} 个文件正在被占用或需要管理员权限，已跳过。" -f $clr.skipped)
+                retry_action = $failInfo.retry_action
+            })
+        }
         $noteStr = if ($clr.skipped -gt 0) {
             "已清空目录内 $($clr.deleted) 项（保留父目录），另有 $($clr.skipped) 个正在被占用的文件已安全跳过。"
         } else {
@@ -782,26 +991,42 @@ foreach ($cand in $Candidates) {
         $res = Invoke-DeleteFileSafe $p
         if ($res.ok) {
             $TotalFreedBytes += $res.bytes
-            if ($Mode -eq "permanent") { $PermanentDeletedCount++ } else { $MovedToRecycleCount++ }
+            if ($isEffectivePermanent) {
+                $PermanentlyDeletedBytes += $res.bytes
+                $PermanentDeletedCount++
+            } else {
+                $TrashedBytes += $res.bytes
+                $MovedToRecycleCount++
+            }
             $Results.Add([ordered]@{
-                id            = $cand.id
-                name          = $cand.name
-                path          = $p
-                action        = $actionName
-                status        = if ($Mode -eq "permanent") { "deleted" } else { "trashed" }
-                planned_bytes = $preBytes
-                freed_bytes   = $res.bytes
-                skipped_files = 0
-                note          = if ($Mode -eq "permanent") { "已永久删除文件。" } else { "已安全移入 Windows 回收站（可撤回恢复）。" }
+                id                         = $cand.id
+                name                       = $cand.name
+                path                       = $p
+                action                     = $actionName
+                status                     = if ($willOverflowPermanent) { "permanently_deleted_overflow" } elseif ($Mode -eq "permanent") { "deleted" } else { "trashed" }
+                planned_bytes              = $preBytes
+                freed_bytes                = $res.bytes
+                skipped_files              = 0
+                allowed_protected_user_dir = [bool]$guard.unlocked_user_protected
+                note                       = if ($willOverflowPermanent) { "因超出回收站上限（已显式授权），已永久删除且无法从回收站恢复。" } elseif ($Mode -eq "permanent") { "已永久删除文件。" } else { "已安全移入 Windows 回收站（可撤回恢复）。" }
             })
         } else {
             $SkippedLockedCount++
+            $failInfo = Classify-FailureReason $res.err $p
             $SkippedList.Add([ordered]@{
                 id     = $cand.id
                 name   = $cand.name
                 path   = $p
-                status = "skipped_locked"
-                reason = $res.err
+                status = $failInfo.category
+                reason = $failInfo.reason
+            })
+            $RetryList.Add([ordered]@{
+                id           = $cand.id
+                name         = $cand.name
+                path         = $p
+                category     = $failInfo.category
+                reason       = $failInfo.reason
+                retry_action = $failInfo.retry_action
             })
         }
     } else {
@@ -823,26 +1048,42 @@ foreach ($cand in $Candidates) {
             $postBytes = Get-PathSizeBytes $p
             $freed = [int64]([math]::Max(0L, ($preBytes - $postBytes)))
             $TotalFreedBytes += $freed
-            if ($Mode -eq "permanent") { $PermanentDeletedCount++ } else { $MovedToRecycleCount++ }
+            if ($isEffectivePermanent) {
+                $PermanentlyDeletedBytes += $freed
+                $PermanentDeletedCount++
+            } else {
+                $TrashedBytes += $freed
+                $MovedToRecycleCount++
+            }
             $Results.Add([ordered]@{
-                id            = $cand.id
-                name          = $cand.name
-                path          = $p
-                action        = $actionName
-                status        = if ($Mode -eq "permanent") { "deleted" } else { "trashed" }
-                planned_bytes = $preBytes
-                freed_bytes   = $freed
-                skipped_files = 0
-                note          = if ($Mode -eq "permanent") { "已永久删除目录。" } else { "已安全移入 Windows 回收站（可撤回恢复）。" }
+                id                         = $cand.id
+                name                       = $cand.name
+                path                       = $p
+                action                     = $actionName
+                status                     = if ($willOverflowPermanent) { "permanently_deleted_overflow" } elseif ($Mode -eq "permanent") { "deleted" } else { "trashed" }
+                planned_bytes              = $preBytes
+                freed_bytes                = $freed
+                skipped_files              = 0
+                allowed_protected_user_dir = [bool]$guard.unlocked_user_protected
+                note                       = if ($willOverflowPermanent) { "因超出回收站上限（已显式授权），已永久删除且无法从回收站恢复。" } elseif ($Mode -eq "permanent") { "已永久删除目录。" } else { "已安全移入 Windows 回收站（可撤回恢复）。" }
             })
         } catch {
             $SkippedLockedCount++
+            $failInfo = Classify-FailureReason $_.Exception.Message $p
             $SkippedList.Add([ordered]@{
                 id     = $cand.id
                 name   = $cand.name
                 path   = $p
-                status = "skipped_locked"
-                reason = ("部分或全部文件正在被占用或权限不足：{0}" -f $_.Exception.Message)
+                status = $failInfo.category
+                reason = $failInfo.reason
+            })
+            $RetryList.Add([ordered]@{
+                id           = $cand.id
+                name         = $cand.name
+                path         = $p
+                category     = $failInfo.category
+                reason       = $failInfo.reason
+                retry_action = $failInfo.retry_action
             })
         }
     }
@@ -873,21 +1114,25 @@ foreach ($drv in [System.IO.DriveInfo]::GetDrives()) {
 
 $Elapsed = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
 $SummaryObj = [ordered]@{
-    os                      = "Windows"
-    mode                    = $Mode
-    dry_run                 = $IsDryRun
-    elapsed_seconds         = $Elapsed
-    planned_bytes           = $TotalPlannedBytes
-    freed_bytes             = $TotalFreedBytes
-    moved_to_recycle_count  = $MovedToRecycleCount
-    emptied_count           = $EmptiedCount
-    permanent_deleted_count = $PermanentDeletedCount
-    skipped_locked_count    = $SkippedLockedCount
-    blocked_protected_count = $BlockedCount
-    results                 = $Results.ToArray()
-    skipped                 = $SkippedList.ToArray()
-    blocked                 = $BlockedList.ToArray()
-    updated_disks           = $UpdatedDisks.ToArray()
+    os                        = "Windows"
+    mode                      = $Mode
+    dry_run                   = $IsDryRun
+    elapsed_seconds           = $Elapsed
+    planned_bytes             = $TotalPlannedBytes
+    freed_bytes               = $TotalFreedBytes
+    trashed_bytes             = $TrashedBytes
+    permanently_deleted_bytes = $PermanentlyDeletedBytes
+    moved_to_recycle_count    = $MovedToRecycleCount
+    emptied_count             = $EmptiedCount
+    permanent_deleted_count   = $PermanentDeletedCount
+    skipped_locked_count      = $SkippedLockedCount
+    blocked_protected_count   = $BlockedCount
+    blocked_overflow_count    = $BlockedOverflowCount
+    results                   = $Results.ToArray()
+    skipped                   = $SkippedList.ToArray()
+    blocked                   = $BlockedList.ToArray()
+    retry_list                = $RetryList.ToArray()
+    updated_disks             = $UpdatedDisks.ToArray()
 }
 
 $JsonText = $SummaryObj | ConvertTo-Json -Depth 8 -Compress
@@ -909,17 +1154,25 @@ if ($IsDryRun) {
 } else {
     Write-Output "=== Windows 安全清理执行完成 ==="
     $modeLabel = if ($Mode -eq "permanent") { "永久删除" } else { "移入 Windows 回收站（可撤回）" }
-    Write-Output ("清理模式: {0} | 耗时: {1}s | 本次释放: {2}" -f $modeLabel, $Elapsed, (Fmt-Size $TotalFreedBytes))
-    Write-Output ("移入回收站: {0} 项 | 清空回收站: {1} 项 | 跳过占用/权限项: {2} | 安全围栏拦截: {3} 项" -f $MovedToRecycleCount, $EmptiedCount, $SkippedLockedCount, $BlockedCount)
+    Write-Output ("清理模式: {0} | 耗时: {1}s | 本次释放合计: {2}" -f $modeLabel, $Elapsed, (Fmt-Size $TotalFreedBytes))
+    Write-Output ("  ↳ 移入回收站（可撤回）: {0} ({1} 项) | 永久删除/清空: {2} ({3} 项)" -f (Fmt-Size $TrashedBytes), $MovedToRecycleCount, (Fmt-Size $PermanentlyDeletedBytes), ($EmptiedCount + $PermanentDeletedCount))
+    Write-Output ("  ↳ 跳过占用/权限项: {0} | 安全围栏/溢出拦截: {1} 项（其中回收站溢出拦截 {2} 项）" -f $SkippedLockedCount, $BlockedCount, $BlockedOverflowCount)
     foreach ($r in $Results) {
         Write-Output ("  [完成] {0} | 释放 {1} | {2}" -f $r.name, (Fmt-Size $r.freed_bytes), $r.note)
     }
 }
 
 if ($BlockedList.Count -gt 0) {
-    Write-Output "🛡️ 安全围栏拦截项（绝不删除）："
+    Write-Output "🛡️ 安全围栏拦截项（未执行删除）："
     foreach ($b in $BlockedList) {
-        Write-Output ("  [已拦截] {0} -> {1}" -f $b.path, $b.reason)
+        Write-Output ("  [{0}] {1} -> {2}" -f $b.status, $b.path, $b.reason)
+    }
+}
+
+if ($RetryList.Count -gt 0) {
+    Write-Output "🔁 可重试清单（按原因分类）："
+    foreach ($rt in $RetryList) {
+        Write-Output ("  [{0}] {1} -> {2} | 建议：{3}" -f $rt.category, $rt.path, $rt.reason, $rt.retry_action)
     }
 }
 

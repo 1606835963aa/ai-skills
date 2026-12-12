@@ -36,13 +36,7 @@ $MB = [double](1024L * 1024L)
 $MinLargeBytes = [int64]$MinLargeMB * 1024L * 1024L
 $MinDupBytes = [int64]$MinDupMB * 1024L * 1024L
 
-# 根据档位自动设置超时时间
-if ($TimeoutSeconds -le 0) {
-    if ($Tier -eq 1) { $TimeoutSeconds = 20 }
-    elseif ($Tier -eq 3) { $TimeoutSeconds = 180 }
-    else { $TimeoutSeconds = 75 }
-}
-
+# 默认不设超时（TimeoutSeconds <= 0 表示扫描 100% 完成，绝不中途截断）
 $TierNames = @{
     1 = "第 1 档 · 轻量快清"
     2 = "第 2 档 · 深度扫雷"
@@ -50,11 +44,15 @@ $TierNames = @{
 }
 $TierName = $TierNames[$Tier]
 
-# 第 3 档为查重阶段预留至少 35% 超时预算
-if ($Tier -eq 3) {
-    $ScanPhaseTimeout = [math]::Max(30.0, [math]::Min(($TimeoutSeconds * 0.65), ($TimeoutSeconds - 20.0)))
+# 若显式传入 -TimeoutSeconds > 0，第 3 档为查重预留至少 35% 预算；否则 0.0 表示无超时
+if ($TimeoutSeconds -gt 0) {
+    if ($Tier -eq 3) {
+        $ScanPhaseTimeout = [math]::Max(30.0, [math]::Min(($TimeoutSeconds * 0.65), ($TimeoutSeconds - 20.0)))
+    } else {
+        $ScanPhaseTimeout = [double]$TimeoutSeconds
+    }
 } else {
-    $ScanPhaseTimeout = [double]$TimeoutSeconds
+    $ScanPhaseTimeout = 0.0
 }
 
 $CategoriesMeta = @{
@@ -286,8 +284,8 @@ if ($rawDrives.Equals("ALL", [System.StringComparison]::OrdinalIgnoreCase)) {
 
 $ScanSysDrive = $SelectedDriveSet.Contains($SysDrive)
 
-# 多盘公平时间预算：防止巨大的 C/D 盘耗尽全部时间饿死 E/F/Z 等其他盘
-$DriveBudgetSec = if ($SelectedDrives.Count -gt 1) {
+# 多盘公平时间预算（仅当显式传入 -TimeoutSeconds > 0 时生效；0 表示 100% 扫描完成无超时）
+$DriveBudgetSec = if ($ScanPhaseTimeout -gt 0 -and $SelectedDrives.Count -gt 1) {
     [math]::Max(12.0, [double]([int]($ScanPhaseTimeout / [math]::Max(1, $SelectedDrives.Count))))
 } else {
     $ScanPhaseTimeout
@@ -295,6 +293,8 @@ $DriveBudgetSec = if ($SelectedDrives.Count -gt 1) {
 $DriveStartTimes = @{}
 $DriveTimedOut = @{}
 $DriveItemCounts = @{}
+$script:LastProgressAt = $StartTime
+$script:LastProgressFiles = [int64]0
 foreach ($dm in $SelectedDrives) {
     $DriveTimedOut[$dm] = $false
     $DriveItemCounts[$dm] = 0
@@ -309,7 +309,36 @@ function Start-DriveClock([string]$drvMount) {
     }
 }
 
+function Write-ScanProgress([string]$drvLabel) {
+    $now = Get-Date
+    if ((($now - $script:LastProgressAt).TotalSeconds -ge 5.0) -or (($script:TotalFilesScanned - $script:LastProgressFiles) -ge 100000)) {
+        $script:LastProgressAt = $now
+        $script:LastProgressFiles = $script:TotalFilesScanned
+        try {
+            [Console]::Error.WriteLine(("[进度] 已扫 {0:N0} 个文件 (当前盘: {1}, 耗时 {2:N1}s)..." -f $script:TotalFilesScanned, $drvLabel, ($now - $StartTime).TotalSeconds))
+        } catch {}
+    }
+}
+
+function Get-ShortPathHash([string]$p) {
+    $sha = $null
+    try {
+        $norm = (Get-NormPath $p).ToLower()
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($norm)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $h = $sha.ComputeHash($bytes)
+        return ([System.BitConverter]::ToString($h, 0, 3)).Replace("-", "").ToLower()
+    } catch {
+        return "000000"
+    } finally {
+        if ($null -ne $sha) { try { $sha.Dispose() } catch {} }
+    }
+}
+
 function Get-DriveRemainingMs([string]$drvMount) {
+    if ($TimeoutSeconds -le 0 -or $ScanPhaseTimeout -le 0) {
+        return 0
+    }
     $globalRem = ($ScanPhaseTimeout - ((Get-Date) - $StartTime).TotalSeconds)
     if ($SelectedDrives.Count -gt 1) {
         Start-DriveClock $drvMount
@@ -321,6 +350,9 @@ function Get-DriveRemainingMs([string]$drvMount) {
 }
 
 function Test-DriveBudget([string]$drvMount) {
+    if ($TimeoutSeconds -le 0 -or $ScanPhaseTimeout -le 0) {
+        return $true
+    }
     if (-not (Test-TimeLeft $ScanPhaseTimeout)) {
         $DriveTimedOut[$drvMount] = $true
         return $false
@@ -366,7 +398,9 @@ $ProtectedPrefixes = @(
 )
 
 function Test-TimeLeft([double]$limitSec = -1.0) {
+    if ($TimeoutSeconds -le 0) { return $true }
     $cap = if ($limitSec -gt 0) { $limitSec } else { [double]$TimeoutSeconds }
+    if ($cap -le 0) { return $true }
     if (((Get-Date) - $StartTime).TotalSeconds -ge $cap) {
         $script:TimedOut = $true
         return $false
@@ -1271,9 +1305,27 @@ function Detect-OrphanApps {
         "pip", "npm", "npmcache", "yarn", "pnpm", "nuget", "dotnet", "python", "pypa", "uv", "cargo",
         "rustup", "gradle", "maven", "java", "oracle", "sun", "git", "github", "wsl", "chocolatey",
         "scoop", "msys64", "mingw64", "antigravity", "gemini", "claude", "codex",
-        "tencent", "wechat", "xwechat", "qq", "jianyingpro", "bytedance"
+        "tencent", "wechat", "xwechat", "qq", "qqex", "jianyingpro", "bytedance",
+        "adobe", "rime", "modorganizer", "devin", "steam", "epic", "epicgames", "riot", "riotgames",
+        "mihoyo", "hoyoverse", "genshin", "blizzard", "battle", "ubisoft", "origin", "ea", "rockstar",
+        "savedgames", "mygames", "gamesaves"
     )
     foreach ($an in $allowNames) { [void]$safeAllowlist.Add($an) }
+
+    function Test-HasLauncherExe([System.IO.DirectoryInfo]$dirObj) {
+        $checked = 0
+        try {
+            foreach ($f in $dirObj.EnumerateFiles("*.exe")) { return $true }
+            foreach ($sd in $dirObj.EnumerateDirectories()) {
+                $checked++
+                if ($checked -gt 12) { break }
+                try {
+                    foreach ($sf in $sd.EnumerateFiles("*.exe")) { return $true }
+                } catch {}
+            }
+        } catch {}
+        return $false
+    }
 
     $scanRoots = @(
         @{ path = $LocalApp; label = "AppData\Local" },
@@ -1308,10 +1360,13 @@ function Detect-OrphanApps {
 
                     # 检查是否命中安全白名单关键词前缀
                     $isSafeVendor = $false
-                    foreach ($prefix in @("microsoft", "windows", "intel", "nvidia", "amd", "google")) {
+                    foreach ($prefix in @("microsoft", "windows", "intel", "nvidia", "amd", "google", "adobe", "tencent", "qqex", "apple", "rime", "modorganizer", "devin")) {
                         if ($normName.StartsWith($prefix)) { $isSafeVendor = $true; break }
                     }
                     if ($isSafeVendor) { continue }
+
+                    # 若目录内包含可执行启动器 (.exe)，高度可能是绿色/免安装工具，不判为卸载残留
+                    if (Test-HasLauncherExe $d) { continue }
 
                     # 交叉比对已安装软件列表
                     $matched = $false
@@ -1331,6 +1386,7 @@ function Detect-OrphanApps {
                     $lastModDays = Get-DirLastModifiedDays $d
                     if ($lastModDays -lt 30) { continue }
                     $confLevel = if ($lastModDays -ge 90) { "high" } else { "medium" }
+                    $idleLbl = if ($lastModDays -ge 90) { "长期闲置 (≥90天)" } else { "中期闲置 (30–89天)" }
 
                     # 测量体积，只保留 >= 30MB 的明显疑似残留
                     $st = Walk-Subtree $d.FullName
@@ -1348,6 +1404,7 @@ function Detect-OrphanApps {
                             file_count         = [int]$st.files
                             last_modified_days = [int]$lastModDays
                             confidence         = $confLevel
+                            idle_label         = $idleLbl
                         })
                     }
                 } catch { $script:SkippedCount++ }
@@ -1361,9 +1418,9 @@ function Detect-OrphanApps {
         $idx++
         $oid = "orphan_$idx"
         [void]$ClaimedPaths.Add($o.norm_path)
-        $confText = if ($o.confidence -eq "high") { "高置信度 · 已闲置 $($o.last_modified_days) 天" } else { "中置信度 · 已闲置 $($o.last_modified_days) 天（请确认非免安装绿色软件）" }
+        $confText = if ($o.confidence -eq "high") { "$($o.idle_label) · 已 $($o.last_modified_days) 天未改动" } else { "$($o.idle_label) · 已 $($o.last_modified_days) 天未改动（请确认非免安装绿色软件或游戏存档）" }
         $reason = "在 $($o.root_label) 中发现的疑似已卸载软件残留目录（系统已安装列表与 Program Files 中未找到匹配；$confText）。"
-        $tip = "先确认电脑里已不再使用「$($o.raw_name)」这款软件（也不是免安装绿色工具），确认后即可放心移入回收站。"
+        $tip = "先确认电脑里已不再使用「$($o.raw_name)」这款软件（也不是免安装绿色工具或游戏存档），确认后即可放心移入回收站。"
         $openCmd = ('explorer "{0}"' -f $o.path)
         $OrphanApps.Add([ordered]@{
             id                 = $oid
@@ -1373,6 +1430,7 @@ function Detect-OrphanApps {
             bytes              = $o.bytes
             last_modified_days = [int]$o.last_modified_days
             confidence         = $o.confidence
+            idle_label         = $o.idle_label
             reason             = $reason
             action_tip         = $tip
             open_cmd           = $openCmd
@@ -1608,8 +1666,16 @@ foreach ($drvMount in $SelectedDrives) {
             }
 
             $minDirBytes = if ($Tier -eq 1) { 50L * 1024L * 1024L } else { 20L * 1024L * 1024L }
+            $sanitizedSlug = ([regex]::Replace($rd.Name, '[^A-Za-z0-9]', '_')).Trim('_')
+            if ($sanitizedSlug.Length -gt 12) { $sanitizedSlug = $sanitizedSlug.Substring(0, 12).Trim('_') }
+            $pathHash6 = Get-ShortPathHash $rd.FullName
+            $uniqueDrvId = if ([string]::IsNullOrEmpty($sanitizedSlug)) {
+                ("drv_{0}_{1}" -f $drvLetter.ToLower(), $pathHash6)
+            } else {
+                ("drv_{0}_{1}_{2}" -f $drvLetter.ToLower(), $sanitizedSlug, $pathHash6)
+            }
             $targetObj = @{
-                id         = ("drv_" + $drvLetter.ToLower() + "_" + $dirIdx)
+                id         = $uniqueDrvId
                 title      = $title
                 path       = $rd.FullName
                 category   = $cat
@@ -1620,6 +1686,7 @@ foreach ($drvMount in $SelectedDrives) {
                 min_bytes  = $minDirBytes
             }
             Add-ScannedTarget $targetObj $depthCap
+            Write-ScanProgress $drvMount
         }
     } catch { $script:SkippedCount++ }
 }
@@ -1629,6 +1696,43 @@ foreach ($drvMount in $SelectedDrives) {
 # ==============================================================================
 $DuplicateGroups = New-Object 'System.Collections.Generic.List[object]'
 [int64]$DupReclaimableBytes = 0
+[int64]$AutoCleanableDupBytes = 0
+$AutoCleanableDupCount = 0
+
+$RuntimeDupExts = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($rext in @(".dll", ".exe", ".sys", ".so", ".dylib", ".pyd", ".ocx", ".pak", ".vpk", ".dat", ".bin", ".asar", ".node", ".jar", ".class", ".bundle", ".framework", ".app")) {
+    [void]$RuntimeDupExts.Add($rext)
+}
+
+$RuntimeDupDirMarkers = @(
+    "\program files\",
+    "\program files (x86)\",
+    "\steamlibrary\",
+    "\wegameapps\",
+    "\epic\",
+    "\epic games\",
+    "\genshin",
+    "\riot games\",
+    "\league of legends\",
+    "\appdata\local\programs\",
+    "\node_modules\",
+    "\.venv\",
+    "\site-packages\",
+    "\venv\"
+)
+
+function Test-IsRuntimeDupFile([string]$filePath) {
+    if ([string]::IsNullOrWhiteSpace($filePath)) { return $false }
+    try {
+        $ext = [System.IO.Path]::GetExtension($filePath)
+        if (-not [string]::IsNullOrEmpty($ext) -and $RuntimeDupExts.Contains($ext)) { return $true }
+    } catch {}
+    $lo = $filePath.ToLower()
+    foreach ($mk in $RuntimeDupDirMarkers) {
+        if ($lo.Contains($mk)) { return $true }
+    }
+    return $false
+}
 
 function Get-QuickPartialHash([string]$filePath, [int64]$fileSize) {
     $fs = $null
@@ -1735,6 +1839,14 @@ if ($Tier -eq 3 -and $SizeBuckets.Count -gt 0 -and (Test-TimeLeft)) {
                     }
                     $diffSec = if ($minTicks -le $maxTicks) { ([double]($maxTicks - $minTicks)) / 10000000.0 } else { 999999.0 }
                     $isSameMtime = ($diffSec -le 60.0) -or ($uniqueDates.Count -le 1)
+                    $hasRuntimeCopy = $false
+                    foreach ($cf in $fl) {
+                        if (Test-IsRuntimeDupFile $cf.path) { $hasRuntimeCopy = $true; break }
+                    }
+                    $skipAutoReason = ""
+                    if ($hasRuntimeCopy) { $skipAutoReason = "runtime_file" }
+                    elseif ($isSameMtime) { $skipAutoReason = "same_mtime" }
+                    $isAutoCleanable = [string]::IsNullOrEmpty($skipAutoReason)
                     $rawDupGroups.Add([ordered]@{
                         hash              = $fkv.Key
                         file_name         = $fl[0].name
@@ -1742,6 +1854,8 @@ if ($Tier -eq 3 -and $SizeBuckets.Count -gt 0 -and (Test-TimeLeft)) {
                         copies            = $copies
                         reclaimable_bytes = $reclaim
                         same_mtime        = [bool]$isSameMtime
+                        auto_cleanable    = [bool]$isAutoCleanable
+                        skip_auto_reason  = $skipAutoReason
                         files             = $sortedCopies.ToArray()
                     })
                 }
@@ -1754,6 +1868,10 @@ if ($Tier -eq 3 -and $SizeBuckets.Count -gt 0 -and (Test-TimeLeft)) {
         if ($null -eq $dg) { continue }
         $dupIdx++
         $DupReclaimableBytes += [int64]$dg.reclaimable_bytes
+        if ($dg.auto_cleanable) {
+            $AutoCleanableDupBytes += [int64]$dg.reclaimable_bytes
+            $AutoCleanableDupCount++
+        }
         $DuplicateGroups.Add([ordered]@{
             id                = "dup_$dupIdx"
             hash              = $dg.hash
@@ -1762,6 +1880,8 @@ if ($Tier -eq 3 -and $SizeBuckets.Count -gt 0 -and (Test-TimeLeft)) {
             copies            = $dg.copies
             reclaimable_bytes = $dg.reclaimable_bytes
             same_mtime        = [bool]$dg.same_mtime
+            auto_cleanable    = [bool]$dg.auto_cleanable
+            skip_auto_reason  = $dg.skip_auto_reason
             files             = @($dg.files)
         })
     }
@@ -1788,10 +1908,12 @@ function Build-OptimizationDiagnostics {
     # 诊断 A：微信 / QQ / 剪映在 C 盘暴涨，且 D/E 盘有充裕空间 -> 建议安全迁盘
     if ($ScanSysDrive -and $null -ne $bestAltDrive -and $bestAltDrive.free_bytes -ge (20L * 1024L * 1024L * 1024L)) {
         $migrateNames = New-Object 'System.Collections.Generic.List[string]'
+        $migrateIds = New-Object 'System.Collections.Generic.List[string]'
         [int64]$migrateBytes = 0
         foreach ($it in $BaseItems) {
             if ($it.id -in @("win_wechat_old", "win_wechat_new", "win_qq", "win_jianying") -and $it.bytes -ge (2L * 1024L * 1024L * 1024L)) {
                 $migrateNames.Add(("{0} ({1})" -f $it.name, (Fmt-Size $it.bytes)))
+                $migrateIds.Add($it.id)
                 $migrateBytes += [int64]$it.bytes
             }
         }
@@ -1810,6 +1932,8 @@ function Build-OptimizationDiagnostics {
                 priority     = "高"
                 description  = ("检测到系统盘存在体积较大的高频应用数据：{0}；而 {1} 盘仍有 {2} 可用空间，直接迁盘既不丢聊天记录又能彻底治本。" -f ($migrateNames -join "、"), $altLetter, (Fmt-Size $bestAltDrive.free_bytes))
                 steps        = $steps.ToArray()
+                source_ids   = $migrateIds.ToArray()
+                metric_basis = "多目录累加"
             })
         }
     }
@@ -1834,6 +1958,8 @@ function Build-OptimizationDiagnostics {
                 priority     = if ($hiberItem.bytes -ge (8L * 1024L * 1024L * 1024L)) { "高" } else { "中" }
                 description  = ("系统根目录的休眠镜像 hiberfil.sys 当前占用 {0}。台式机或很少用休眠的笔记本关闭后可瞬间腾出大块 C 盘空间。" -f (Fmt-Size $hiberItem.bytes))
                 steps        = $steps.ToArray()
+                source_ids   = @("win_hiberfil")
+                metric_basis = "单项实测"
             })
         }
     }
@@ -1841,9 +1967,11 @@ function Build-OptimizationDiagnostics {
     # 诊断 C：回收站 + Windows Update + 临时目录一键快清
     [int64]$quickSysBytes = 0
     $quickParts = New-Object 'System.Collections.Generic.List[string]'
+    $quickIds = New-Object 'System.Collections.Generic.List[string]'
     foreach ($it in $BaseItems) {
         if ($it.kind -eq "trash" -or $it.id -in @("win_update_dl", "win_delivery_opt", "win_user_temp", "win_sys_temp")) {
             $quickSysBytes += [int64]$it.bytes
+            $quickIds.Add($it.id)
             if ($it.bytes -ge (100L * 1024L * 1024L)) {
                 $quickParts.Add(("{0} ({1})" -f $it.name, (Fmt-Size $it.bytes)))
             }
@@ -1863,34 +1991,39 @@ function Build-OptimizationDiagnostics {
             priority     = if ($quickSysBytes -ge (3L * 1024L * 1024L * 1024L)) { "高" } else { "中" }
             description  = ("回收站、系统更新残留与临时目录合计占用了 {0}（含：{1}），属于零风险即清项。" -f (Fmt-Size $quickSysBytes), ($quickParts -join "、"))
             steps        = $steps.ToArray()
+            source_ids   = $quickIds.ToArray()
+            metric_basis = "多目录累加"
         })
     }
 
     # 诊断 D：疑似已卸载软件残留清理
     if ($OrphanApps.Count -gt 0) {
         [int64]$orphTot = 0
-        foreach ($oa in $OrphanApps) { $orphTot += [int64]$oa.bytes }
+        $orphIds = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($oa in $OrphanApps) { $orphTot += [int64]$oa.bytes; $orphIds.Add($oa.id) }
         if ($orphTot -ge (100L * 1024L * 1024L)) {
             $topNames = New-Object 'System.Collections.Generic.List[string]'
             foreach ($oa in ($OrphanApps | Select-Object -First 4)) { $topNames.Add($oa.app_name) }
             $steps = New-Object 'System.Collections.Generic.List[string]'
             $steps.Add("在下方总表切换到「👻 软件残留」标签，逐条核对是否确实已卸载。")
-            $steps.Add("排除绿色免安装工具后，点击路径定位到对应目录并移至回收站观察 3 天。")
+            $steps.Add("排除绿色免安装工具与游戏存档后，点击路径定位到对应目录并移至回收站观察 3 天。")
             $steps.Add("确认常用软件运行正常后清空回收站完成释放。")
             $OptimizationPlan.Add([ordered]@{
                 id           = "opt_orphan_cleanup"
                 area         = "软件残留"
-                title        = ("清理 {0} 个疑似已卸载软件残留目录" -f $OrphanApps.Count)
+                title        = ("核查 {0} 个长期闲置疑似软件残留目录" -f $OrphanApps.Count)
                 impact_bytes = $orphTot
                 impact_label = ("预计可释放约 {0}" -f (Fmt-Size $orphTot))
                 priority     = if ($orphTot -ge (2L * 1024L * 1024L * 1024L)) { "高" } else { "中" }
-                description  = ("交叉比对注册表与安装目录后，发现 {0} 个 AppData/ProgramData 疑似残留目录（如 {1} 等），合计 {2}。" -f $OrphanApps.Count, ($topNames -join "、"), (Fmt-Size $orphTot))
+                description  = ("交叉比对注册表与安装目录后，发现 {0} 个超过 30 天未动的 AppData/ProgramData 疑似残留目录（如 {1} 等），合计 {2}。" -f $OrphanApps.Count, ($topNames -join "、"), (Fmt-Size $orphTot))
                 steps        = $steps.ToArray()
+                source_ids   = $orphIds.ToArray()
+                metric_basis = "残留目录累加"
             })
         }
     }
 
-    # 诊断 E：重复文件与长期吃灰文件清理
+    # 诊断 E：重复文件与长期吃灰文件清理（区分可一键清理副本 vs 运行库/同时间需人工核对组）
     [int64]$staleEst = 0
     $staleCntEst = 0
     foreach ($lf in $LargeFiles) {
@@ -1900,24 +2033,32 @@ function Build-OptimizationDiagnostics {
         }
     }
     if ($DupReclaimableBytes -ge (50L * 1024L * 1024L) -or $staleEst -ge (500L * 1024L * 1024L)) {
-        $combBytes = [int64]($DupReclaimableBytes + $staleEst)
+        $combBytes = [int64]($AutoCleanableDupBytes + $staleEst)
+        if ($combBytes -le 0) { $combBytes = $DupReclaimableBytes }
+        $dupSrcIds = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($dg in ($DuplicateGroups | Select-Object -First 15)) { $dupSrcIds.Add($dg.id) }
+        $manualDupCount = $DuplicateGroups.Count - $AutoCleanableDupCount
         $steps = New-Object 'System.Collections.Generic.List[string]'
-        if ($DuplicateGroups.Count -gt 0) {
-            $steps.Add("在报告切换到「👯 重复文件」标签，每组内容完全一致的文件只保留路径最整齐的一份，删除多余副本。")
+        if ($AutoCleanableDupCount -gt 0) {
+            $steps.Add(("明确有新旧之分且非程序运行文件的 {0} 组重复副本（约 {1}）可直接通过 group_all_dups 保留最新一份并清理旧副本。" -f $AutoCleanableDupCount, (Fmt-Size $AutoCleanableDupBytes)))
+        }
+        if ($manualDupCount -gt 0) {
+            $steps.Add(("其余 {0} 组属于程序/游戏运行文件或修改时间完全一致的副本，已自动排除出一键清理，请在「👯 重复文件」标签人工确认后再处理。" -f $manualDupCount))
         }
         if ($staleCntEst -gt 0) {
             $steps.Add("在总表按「闲置天数」倒序筛选超过 180 天未动的大文件，把旧录屏、旧安装包和归档视频移走或删除。")
         }
-        $steps.Add("建议为重要历史素材建立「按年份归档」文件夹，避免反复下载同一文件造成重复堆积。")
         $OptimizationPlan.Add([ordered]@{
             id           = "opt_dup_and_stale"
             area         = "重复与堆积"
-            title        = "清理精确重复副本与半年以上吃灰大文件"
+            title        = "清理可自动去重副本与半年以上吃灰大文件"
             impact_bytes = $combBytes
-            impact_label = ("重复可省 {0} · 吃灰 {1}" -f (Fmt-Size $DupReclaimableBytes), (Fmt-Size $staleEst))
+            impact_label = ("可一键去重 {0}（全部重复 {1}）· 吃灰 {2}" -f (Fmt-Size $AutoCleanableDupBytes), (Fmt-Size $DupReclaimableBytes), (Fmt-Size $staleEst))
             priority     = if ($combBytes -ge (5L * 1024L * 1024L * 1024L)) { "高" } else { "中" }
-            description  = ("通过 SHA-256 指纹核验发现 {0} 组完全相同的重复大文件（可省 {1}），同时发现 {2} 个超过 180 天未碰过的大文件（合计 {3}）。" -f $DuplicateGroups.Count, (Fmt-Size $DupReclaimableBytes), $staleCntEst, (Fmt-Size $staleEst))
+            description  = ("SHA-256 指纹核验共发现 {0} 组精确重复文件（理论总可省 {1}），其中 {2} 组（{3}）适合一键保留最新去重，另 {4} 组为程序运行文件或同时间戳需人工核对；同时发现 {5} 个超过 180 天未动大文件（{6}，注意可能与上层目录重叠统计）。" -f $DuplicateGroups.Count, (Fmt-Size $DupReclaimableBytes), $AutoCleanableDupCount, (Fmt-Size $AutoCleanableDupBytes), $manualDupCount, $staleCntEst, (Fmt-Size $staleEst))
             steps        = $steps.ToArray()
+            source_ids   = $dupSrcIds.ToArray()
+            metric_basis = "可一键去重+吃灰估算"
         })
     }
 
@@ -1969,6 +2110,8 @@ function Build-OptimizationDiagnostics {
                 priority     = if ($clutterBytes -ge (5L * 1024L * 1024L * 1024L) -or ($deskLoose + $dlLoose) -ge 80) { "高" } else { "中" }
                 description  = ("桌面当前散落 {0} 个实体文件 + {1} 个文件夹，下载目录积压 {2} 个文件（含 {3} 个安装包、{4} 个压缩包），不仅占着系统盘，找文件也极费时间。" -f $deskLoose, $deskDirs, $dlLoose, $dlInstallers, $dlArchives)
                 steps        = $steps.ToArray()
+                source_ids   = @("win_desktop", "win_downloads")
+                metric_basis = "一级散落文件统计"
             })
         }
     }
@@ -2035,6 +2178,8 @@ function Detect-HiddenSpace {
                     priority     = "高"
                     description  = ("检测到系统升级遗留目录 C:\Windows.old，占用 {0}。通过系统自带清理工具可 100% 安全释放。" -f (Fmt-Size $resOld.bytes))
                     steps        = $stepsOld.ToArray()
+                    source_ids   = @("win_windows_old")
+                    metric_basis = "单项实测"
                 })
             }
         }
@@ -2126,6 +2271,8 @@ function Detect-HiddenSpace {
         $stepsV = New-Object 'System.Collections.Generic.List[string]'
         $stepsV.Add("在终端运行 docker system prune（如使用 Docker）和 wsl --shutdown 关闭所有 Linux 子系统。")
         $stepsV.Add("以管理员身份打开 PowerShell，运行 Optimize-VHD -Path `"<vhdx路径>`" -Mode Full（或使用 diskpart select vdisk + compact vdisk）压缩回收空洞空间。")
+        $vhdxSrcIds = New-Object 'System.Collections.Generic.List[string]'
+        for ($vi = 1; $vi -le $vhdxIdx; $vi++) { $vhdxSrcIds.Add("win_wsl_vhdx_$vi") }
         $OptimizationPlan.Add([ordered]@{
             id           = "opt_wsl_vhdx_compact"
             area         = "系统瘦身"
@@ -2135,6 +2282,8 @@ function Detect-HiddenSpace {
             priority     = if ($vhdxTotalBytes -ge (15L * 1024L * 1024L * 1024L)) { "高" } else { "中" }
             description  = ("发现 {0} 个 WSL2 / Docker 虚拟磁盘文件（合计 {1}），长期使用会产生大量已删文件留下的空洞，通过压缩可安全瘦身。" -f $vhdxIdx, (Fmt-Size $vhdxTotalBytes))
             steps        = $stepsV.ToArray()
+            source_ids   = $vhdxSrcIds.ToArray()
+            metric_basis = "虚拟盘合计"
         })
     }
 
@@ -2329,7 +2478,7 @@ function Build-ActionGroups {
         })
     }
 
-    # 3) group_all_dups: 所有重复文件组的多余副本（始终保留每组索引 0 的最新一份；跳过时间戳完全一致的 same_mtime 组避免盲删）
+    # 3) group_all_dups: 仅纳入 auto_cleanable == true 的重复副本（自动排除程序/游戏运行文件及修改时间完全一致的 same_mtime 组）
     if ($DuplicateGroups.Count -gt 0) {
         $dupPaths = New-Object 'System.Collections.Generic.List[string]'
         $dupNames = New-Object 'System.Collections.Generic.List[string]'
@@ -2337,7 +2486,7 @@ function Build-ActionGroups {
         $autoDupGroupsCount = 0
         foreach ($dg in $DuplicateGroups) {
             if ($null -eq $dg.files -or $dg.files.Count -lt 2) { continue }
-            if ($dg.same_mtime -eq $true) { continue }
+            if (-not $dg.auto_cleanable) { continue }
             $autoDupGroupsCount++
             $dupNames.Add($dg.file_name)
             for ($ci = 1; $ci -lt $dg.files.Count; $ci++) {
@@ -2348,11 +2497,11 @@ function Build-ActionGroups {
         if ($dupPaths.Count -gt 0 -and $dupBytes -ge $minGroupBytes) {
             $ActionGroups.Add([ordered]@{
                 id           = "group_all_dups"
-                title        = ("明确有新旧之分的重复副本 ({0} 组共 {1} 份)" -f $autoDupGroupsCount, $dupPaths.Count)
+                title        = ("可安全一键去重的个人重复副本 ({0} 组共 {1} 份)" -f $autoDupGroupsCount, $dupPaths.Count)
                 count        = $dupPaths.Count
                 bytes        = $dupBytes
                 risk         = "caution"
-                reason       = "SHA-256 指纹完全一致且存在明确新旧修改时间的冗余副本（已自动排除修改时间相同的组），清理时保留最新一份，仅将旧副本移入回收站。"
+                reason       = "SHA-256 指纹完全一致、存在明确新旧修改时间且已排除程序/游戏运行文件的冗余副本；清理时保留最新一份，仅将旧副本移入回收站。"
                 paths        = $dupPaths.ToArray()
                 sample_names = @($dupNames | Select-Object -First 5)
             })
@@ -2658,6 +2807,36 @@ foreach ($lf in ($LargeFiles | Sort-Object -Property bytes -Descending)) {
     })
 }
 
+# 计算去重叠净计的确认后清总空间 (deduped_caution_bytes)，防止 stale/large_file 与所属目录被重复累加
+function Get-DedupedCautionBytes($rows) {
+    $cautionItems = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($r in $rows) {
+        if ($null -eq $r) { continue }
+        if ($r.risk -ne "caution") { continue }
+        if ($r.kind -eq "duplicate") { continue }
+        $np = Get-NormPath ([string]$r.path)
+        if ([string]::IsNullOrEmpty($np)) { continue }
+        $cautionItems.Add(@{ norm = $np; len = $np.Length; bytes = [int64]$r.bytes })
+    }
+    $kept = New-Object 'System.Collections.Generic.List[string]'
+    [int64]$net = 0
+    foreach ($ci in ($cautionItems | Sort-Object -Property len)) {
+        $covered = $false
+        foreach ($kp in $kept) {
+            if ($ci.norm.Equals($kp, [System.StringComparison]::OrdinalIgnoreCase) -or $ci.norm.StartsWith(($kp + "\"), [System.StringComparison]::OrdinalIgnoreCase)) {
+                $covered = $true
+                break
+            }
+        }
+        if (-not $covered) {
+            $kept.Add($ci.norm)
+            $net += $ci.bytes
+        }
+    }
+    return $net
+}
+[int64]$DedupedCautionBytes = Get-DedupedCautionBytes $MasterTable
+
 # ==============================================================================
 # 7. 健康分与默认大白话诊断
 # ==============================================================================
@@ -2738,8 +2917,11 @@ $Report = [ordered]@{
         scanned_bytes               = $ScannedBytes
         safe_cleanable_bytes        = $SafeBytes
         caution_cleanable_bytes     = $CautionBytes
+        deduped_caution_bytes       = $DedupedCautionBytes
         protected_bytes             = $ProtectedBytes
         duplicate_reclaimable_bytes = $DupReclaimableBytes
+        auto_cleanable_bytes        = $AutoCleanableDupBytes
+        auto_cleanable_count        = $AutoCleanableDupCount
         orphan_bytes                = $OrphanBytes
         stale_bytes                 = $StaleBytes
         safe_count                  = $SafeCount
@@ -3086,6 +3268,7 @@ if (-not [string]::IsNullOrWhiteSpace($BriefOut)) {
             bytes              = [int64]$oa.bytes
             last_modified_days = [int]$oa.last_modified_days
             confidence         = $oa.confidence
+            idle_label         = $oa.idle_label
         })
     }
 
@@ -3100,18 +3283,24 @@ if (-not [string]::IsNullOrWhiteSpace($BriefOut)) {
             copies            = [int]$dg.copies
             reclaimable_bytes = [int64]$dg.reclaimable_bytes
             same_mtime        = [bool]$dg.same_mtime
+            auto_cleanable    = [bool]$dg.auto_cleanable
+            skip_auto_reason  = $dg.skip_auto_reason
             keep_path         = $keepP
         })
     }
 
     $compactOpt = New-Object 'System.Collections.Generic.List[object]'
     foreach ($op in $Report.optimization_plan) {
+        $srcIds = if ($op.Contains("source_ids") -and $null -ne $op.source_ids) { @($op.source_ids) } else { @() }
+        $mBasis = if ($op.Contains("metric_basis")) { [string]$op.metric_basis } else { "" }
         $compactOpt.Add([ordered]@{
             id           = $op.id
             area         = $op.area
             title        = $op.title
             priority     = $op.priority
             impact_label = $op.impact_label
+            source_ids   = $srcIds
+            metric_basis = $mBasis
         })
     }
 
@@ -3173,8 +3362,16 @@ if (-not [string]::IsNullOrEmpty($HtmlOut)) {
 }
 
 Write-Output "=== Windows 硬盘只读体检完成 ($TierName) ==="
-Write-Output ("已扫盘符: {0} | 耗时: {1}s | 扫描文件数: {2}" -f $DrivesText, $Elapsed, $script:TotalFilesScanned)
-Write-Output ("🟢 放心清理: {0} | 🟡 确认后清: {1} | 🔴 千万别动: {2}" -f (Fmt-Size $Report.summary.safe_cleanable_bytes), (Fmt-Size $Report.summary.caution_cleanable_bytes), (Fmt-Size $Report.summary.protected_bytes))
+Write-Output ("已扫盘符: {0} | 耗时: {1}s | 扫描文件数: {2} | 超时截断: {3}" -f $DrivesText, $Elapsed, $script:TotalFilesScanned, $script:TimedOut)
+foreach ($d in $Disks) {
+    if (-not $d.scanned) { continue }
+    $flag = if ($d.scan_status -eq "partial_timeout") { "[!] 部分扫描(超时)" } else { "[✓] 完整扫描" }
+    Write-Output ("  {0} {1} ({2}) - {3} 项" -f $flag, $d.mount, $d.label, $d.scanned_items_count)
+}
+if ($script:TimedOut) {
+    Write-Output "⚠️ 注意：部分盘符因显式超时限制未能扫描完整，建议不传 -TimeoutSeconds（默认 0 无超时）重新扫描获取完整结果。"
+}
+Write-Output ("🟢 放心清理: {0} | 🟡 确认后清: {1} (去重叠净计 {2}) | 🔴 千万别动: {3}" -f (Fmt-Size $Report.summary.safe_cleanable_bytes), (Fmt-Size $Report.summary.caution_cleanable_bytes), (Fmt-Size $Report.summary.deduped_caution_bytes), (Fmt-Size $Report.summary.protected_bytes))
 if ($Tier -ge 2) {
     Write-Output ("👻 疑似软件残留: {0} 项 ({1})" -f $Report.summary.orphan_count, (Fmt-Size $Report.summary.orphan_bytes))
 }

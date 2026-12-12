@@ -1425,6 +1425,8 @@ class DiskScannerV2:
         self.seen_archive_paths: Set[str] = set()
         self.wechat_breakdown: List[Dict[str, Any]] = []
         self.hidden_space: List[Dict[str, Any]] = []
+        self.drive_deadlines: Dict[str, float] = {}
+        self.drive_timed_out: Set[str] = set()
         # Tier 3 为查重哈希阶段预留至少 25%（不少于 10s，前提是总超时足够）的时间预算
         if self.tier >= 3 and self.timeout_seconds >= 15.0:
             self.walk_deadline_seconds = min(self.timeout_seconds * 0.75, max(5.0, self.timeout_seconds - 10.0))
@@ -1477,6 +1479,20 @@ class DiskScannerV2:
             if elapsed >= self.timeout_seconds:
                 self.timed_out = True
             return False
+        return True
+
+    def _drive_time_left(self, drive_mount: Optional[str] = None) -> bool:
+        if not self._walk_time_left():
+            if drive_mount:
+                with self._lock:
+                    self.drive_timed_out.add(drive_mount)
+            return False
+        if drive_mount:
+            dl = self.drive_deadlines.get(drive_mount)
+            if dl is not None and time.monotonic() >= dl:
+                with self._lock:
+                    self.drive_timed_out.add(drive_mount)
+                return False
         return True
 
     def _is_dup_excluded_path(self, path: str) -> bool:
@@ -1579,7 +1595,7 @@ class DiskScannerV2:
                     "open_cmd": make_open_cmd(path, is_file=True),
                 })
 
-    def _fast_physical_walk(self, start_dir: str) -> Tuple[int, int]:
+    def _fast_physical_walk(self, start_dir: str, drive_mount: Optional[str] = None) -> Tuple[int, int]:
         """
         极速快车道：针对 .app / .git / node_modules / .photoslibrary 等只读海量小文件容器，
         跳过 realpath、大文件与查重追踪，纯累加本地物理字节数与文件数（大幅提速 3~5x）。
@@ -1591,7 +1607,7 @@ class DiskScannerV2:
         checks = 0
         while stack:
             checks += 1
-            if checks % 400 == 0 and not self._walk_time_left():
+            if checks % 400 == 0 and not self._drive_time_left(drive_mount):
                 break
             curr = stack.pop()
             try:
@@ -1631,6 +1647,7 @@ class DiskScannerV2:
         collect_dups: bool = False,
         own_norm: Optional[str] = None,
         group_source_tag: str = "",
+        drive_mount: Optional[str] = None,
     ) -> Tuple[int, int, List[Dict[str, Any]]]:
         """
         极速统计目录物理总大小、文件数，以及一级子项大小排行。
@@ -1677,7 +1694,7 @@ class DiskScannerV2:
             return 0, 0, []
 
         for entry in first_level_entries:
-            if not self._walk_time_left():
+            if not self._drive_time_left(drive_mount):
                 break
             try:
                 if _is_reparse_or_symlink(entry):
@@ -1722,7 +1739,7 @@ class DiskScannerV2:
                         and max_depth is None
                         and (low_name in FAST_PATH_DIR_NAMES or low_name.endswith(FAST_PATH_BUNDLE_EXTS))
                     ):
-                        sub_bytes, sub_files = self._fast_physical_walk(epath)
+                        sub_bytes, sub_files = self._fast_physical_walk(epath, drive_mount=drive_mount)
                     else:
                         sub_max = (max_depth - 1) if max_depth is not None else None
                         sub_collect_dups = collect_dups and (low_name not in DUP_SKIP_DIR_NAMES) and (not low_name.endswith(DUP_SKIP_BUNDLE_EXTS))
@@ -1735,6 +1752,7 @@ class DiskScannerV2:
                             record_stale=record_stale,
                             collect_dups=sub_collect_dups,
                             group_source_tag=group_source_tag,
+                            drive_mount=drive_mount,
                         )
                     total_bytes += sub_bytes
                     total_files += sub_files
@@ -1767,6 +1785,7 @@ class DiskScannerV2:
         own_norm: Optional[str] = None,
         group_source_tag: str = "",
         workers: int = 4,
+        drive_mount: Optional[str] = None,
     ) -> Tuple[int, int, List[Dict[str, Any]]]:
         """对特大顶层容器（Documents / Applications / Program Files 等）按一级子目录多线程扇出遍历。"""
         if not os.path.isdir(root_path):
@@ -1779,6 +1798,7 @@ class DiskScannerV2:
                 collect_dups=collect_dups,
                 own_norm=own_norm,
                 group_source_tag=group_source_tag,
+                drive_mount=drive_mount,
             )
 
         root_norm = own_norm or norm_path(root_path)
@@ -1845,14 +1865,14 @@ class DiskScannerV2:
 
         def _scan_one_sub(item: Tuple[str, str, str]) -> Tuple[str, str, int, int]:
             ename, low_name, epath = item
-            if not self._walk_time_left():
+            if not self._drive_time_left(drive_mount):
                 return ename, epath, 0, 0
             if (
                 not has_nested_claims
                 and not has_nested_skips
                 and (low_name in FAST_PATH_DIR_NAMES or low_name.endswith(FAST_PATH_BUNDLE_EXTS))
             ):
-                sb, sf = self._fast_physical_walk(epath)
+                sb, sf = self._fast_physical_walk(epath, drive_mount=drive_mount)
             else:
                 sub_collect_dups = collect_dups and (low_name not in DUP_SKIP_DIR_NAMES) and (not low_name.endswith(DUP_SKIP_BUNDLE_EXTS))
                 sb, sf = self._walk_subtree(
@@ -1864,6 +1884,7 @@ class DiskScannerV2:
                     record_stale=record_stale,
                     collect_dups=sub_collect_dups,
                     group_source_tag=group_source_tag,
+                    drive_mount=drive_mount,
                 )
             return ename, epath, sb, sf
 
@@ -1893,6 +1914,7 @@ class DiskScannerV2:
         record_stale: bool = True,
         collect_dups: bool = False,
         group_source_tag: str = "",
+        drive_mount: Optional[str] = None,
     ) -> Tuple[int, int]:
         total_bytes = 0
         total_files = 0
@@ -1906,7 +1928,7 @@ class DiskScannerV2:
 
         while stack:
             checks += 1
-            if checks % 300 == 0 and not self._walk_time_left():
+            if checks % 300 == 0 and not self._drive_time_left(drive_mount):
                 break
             curr, depth, dup_on = stack.pop()
             try:
@@ -1945,7 +1967,7 @@ class DiskScannerV2:
                                     and max_depth is None
                                     and (low_name in FAST_PATH_DIR_NAMES or low_name.endswith(FAST_PATH_BUNDLE_EXTS))
                                 ):
-                                    fb, ff = self._fast_physical_walk(epath)
+                                    fb, ff = self._fast_physical_walk(epath, drive_mount=drive_mount)
                                     total_bytes += fb
                                     total_files += ff
                                     continue
@@ -2683,6 +2705,7 @@ class DiskScannerV2:
         root_path: str,
         app_label: str,
         collect_dups: bool = False,
+        drive_mount: Optional[str] = None,
     ) -> Tuple[int, int, List[Dict[str, Any]], Dict[str, Any]]:
         """
         微信 / QQ 内部结构化拆解：将底层晦涩哈希目录分类汇总成 5 个大白话桶：
@@ -2708,7 +2731,7 @@ class DiskScannerV2:
 
         while stack:
             checks += 1
-            if checks % 300 == 0 and not self._walk_time_left():
+            if checks % 300 == 0 and not self._drive_time_left(drive_mount):
                 break
             curr = stack.pop()
             rel_low = curr[root_len:].replace("\\", "/").lower()
@@ -2781,6 +2804,7 @@ class DiskScannerV2:
         targets: List[Dict[str, Any]],
         dir_items: List[Dict[str, Any]],
         min_bytes: int = 5 * MB_UNIT,
+        drive_mount: Optional[str] = None,
     ) -> None:
         """预声明路径后多线程并行扫描目标列表，确保零重复计数且大幅提速。"""
         chat_breakdown_ids = {"mac_wechat", "mac_qq", "win_wechat_old", "win_wechat_new", "win_qq"}
@@ -2788,23 +2812,24 @@ class DiskScannerV2:
         desktop_ids = {"mac_desktop", "win_desktop"}
 
         work_list: List[Tuple[Dict[str, Any], str]] = []
-        for t in targets:
-            p = t["path"]
-            if not os.path.exists(p):
-                continue
-            p_norm = norm_path(p)
-            if p_norm in self.claimed_paths:
-                continue
-            # 预先占坑再并发：父子目录可同时并发扫描，父目录会自动跳过已占坑的子目录！
-            self.claimed_paths.add(p_norm)
-            work_list.append((t, p_norm))
+        with self._lock:
+            for t in targets:
+                p = t["path"]
+                if not os.path.exists(p):
+                    continue
+                p_norm = norm_path(p)
+                if p_norm in self.claimed_paths:
+                    continue
+                # 预先占坑再并发：父子目录可同时并发扫描，父目录会自动跳过已占坑的子目录！
+                self.claimed_paths.add(p_norm)
+                work_list.append((t, p_norm))
 
-        if not work_list or not self._walk_time_left():
+        if not work_list or not self._drive_time_left(drive_mount):
             return
 
         def _worker(item_pair: Tuple[Dict[str, Any], str]) -> Optional[Dict[str, Any]]:
             t, p_norm = item_pair
-            if not self._walk_time_left():
+            if not self._drive_time_left(drive_mount):
                 return None
             p = t["path"]
             tid = t["id"]
@@ -2814,7 +2839,7 @@ class DiskScannerV2:
             if tid in chat_breakdown_ids and os.path.isdir(p):
                 app_lbl = "微信" if "wechat" in tid else "QQ"
                 sz, fcount, enriched_subs, bd_rec = self._scan_wechat_or_qq_breakdown(
-                    p, app_label=app_lbl, collect_dups=allow_dups
+                    p, app_label=app_lbl, collect_dups=allow_dups, drive_mount=drive_mount
                 )
                 if sz >= min_bytes and bd_rec["parts"]:
                     with self._lock:
@@ -2833,6 +2858,7 @@ class DiskScannerV2:
                         own_norm=p_norm,
                         group_source_tag=grp_tag,
                         workers=min(4, self.max_workers),
+                        drive_mount=drive_mount,
                     )
                 else:
                     sz, fcount, sub_items = self.scan_dir_stats(
@@ -2844,6 +2870,7 @@ class DiskScannerV2:
                         collect_dups=allow_dups,
                         own_norm=p_norm,
                         group_source_tag=grp_tag,
+                        drive_mount=drive_mount,
                     )
                 enriched_subs = []
                 for s in sub_items:
@@ -2894,13 +2921,33 @@ class DiskScannerV2:
                     if res:
                         dir_items.append(res)
 
-    def _scan_orphan_apps(self, dir_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _dir_newest_mtime_days(self, dir_path: str, base_mtime: float) -> int:
+        """快速获取目录本身及其一级子项中最新的修改时间距今天数（防误判绿色/便携版软件）。"""
+        newest = base_mtime
+        try:
+            with os.scandir(dir_path) as it:
+                for idx, child in enumerate(it):
+                    if idx >= 120:
+                        break
+                    try:
+                        if child.is_symlink():
+                            continue
+                        cm = child.stat(follow_symlinks=False).st_mtime
+                        if cm > newest:
+                            newest = cm
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return max(0, int((self.now_ts - newest) / 86400))
+
+    def _scan_orphan_apps(self, dir_items: List[Dict[str, Any]], drive_mount: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Tier 2 & 3：交叉比对本机已安装软件与 Application Support / Caches / AppData / ProgramData，
-        并行测算候选目录体积，揪出疑似已卸载软件的残留目录（>=20MB 且至少 3 天未改动），
+        并行测算候选目录体积，揪出疑似已卸载软件的残留目录（>=20MB 且最近 30 天内无任何变动，避免误报绿色版软件），
         同时加入 claimed_paths 防止与父目录重复计算。
         """
-        if self.tier < 2 or not self._walk_time_left():
+        if self.tier < 2 or not self._drive_time_left(drive_mount):
             return []
 
         home = str(Path.home())
@@ -2931,12 +2978,13 @@ class DiskScannerV2:
         raw_tasks: List[Tuple[str, str, str, str, int]] = []
 
         for root, root_label in scan_roots:
-            if not self._walk_time_left() or not os.path.isdir(root):
+            if not self._drive_time_left(drive_mount) or not os.path.isdir(root):
                 continue
             try:
                 entries = list(os.scandir(root))
             except OSError:
-                self.skipped_permission_count += 1
+                with self._lock:
+                    self.skipped_permission_count += 1
                 continue
 
             for entry in entries:
@@ -2950,19 +2998,21 @@ class DiskScannerV2:
                     if not _is_likely_orphan_name(entry.name, installed_compacts, installed_tokens):
                         continue
                     st = entry.stat(follow_symlinks=False)
-                    days_old = max(0, int((self.now_ts - st.st_mtime) / 86400))
-                    if days_old < 3:
+                    # 综合目录自身与一级子项最新修改时间：30 天内活跃变动的大概率是便携/绿色版或正在使用的工具
+                    last_mod_days = self._dir_newest_mtime_days(epath, st.st_mtime)
+                    if last_mod_days < 30:
                         continue
-                    raw_tasks.append((epath, enorm, entry.name, root_label, days_old))
+                    raw_tasks.append((epath, enorm, entry.name, root_label, last_mod_days))
                 except OSError:
-                    self.skipped_permission_count += 1
+                    with self._lock:
+                        self.skipped_permission_count += 1
 
         if not raw_tasks:
             return []
 
         def _measure_orphan(item: Tuple[str, str, str, str, int]) -> Optional[Dict[str, Any]]:
-            epath, enorm, raw_name, root_label, days_old = item
-            if not self._walk_time_left():
+            epath, enorm, raw_name, root_label, last_mod_days = item
+            if not self._drive_time_left(drive_mount):
                 return None
             sz, fcount, sub_items = self.scan_dir_stats(
                 epath,
@@ -2971,16 +3021,19 @@ class DiskScannerV2:
                 exclude_claimed=True,
                 record_stale=False,
                 own_norm=enorm,
+                drive_mount=drive_mount,
             )
             if sz < min_orphan_bytes:
                 return None
             disp_name = _format_orphan_display_name(raw_name)
             drive = detect_drive_for_path(epath, self.disks)
+            confidence = "high" if last_mod_days >= 90 else "medium"
+            conf_cn = "高置信度" if confidence == "high" else "中等置信度（请确认非绿色便携软件）"
             reason = (
-                f"在已安装应用列表中未找到「{disp_name}」，该目录位于 {root_label} 且已约 {days_old} 天未变动，疑似已卸载软件遗留的数据/缓存。"
+                f"在已安装应用列表中未找到「{disp_name}」，该目录位于 {root_label} 且最近 {last_mod_days} 天无任何变动（{conf_cn}），疑似已卸载软件残留。"
             )
             action_tip = (
-                f"先点开目录确认你确实已卸载「{disp_name}」且里面没有需要保留的工程/配置，确认后可移入废纸篓/回收站释放空间。"
+                f"先点开目录确认你确实已卸载「{disp_name}」（且不是绿色版/便携工具）后，可移入废纸篓/回收站释放空间。"
             )
             return {
                 "enorm": enorm,
@@ -2990,7 +3043,8 @@ class DiskScannerV2:
                 "drive": drive,
                 "bytes": sz,
                 "file_count": fcount,
-                "days_old": days_old,
+                "last_modified_days": last_mod_days,
+                "confidence": confidence,
                 "reason": reason,
                 "action_tip": action_tip,
                 "open_cmd": make_open_cmd(epath, is_file=False),
@@ -3024,7 +3078,8 @@ class DiskScannerV2:
 
         orphan_apps: List[Dict[str, Any]] = []
         for idx, c in enumerate(top_orphans, start=1):
-            self.claimed_paths.add(c["enorm"])
+            with self._lock:
+                self.claimed_paths.add(c["enorm"])
             oid = f"orphan_{idx}"
             orphan_apps.append({
                 "id": oid,
@@ -3032,6 +3087,8 @@ class DiskScannerV2:
                 "path": c["path"],
                 "drive": c["drive"],
                 "bytes": c["bytes"],
+                "last_modified_days": c["last_modified_days"],
+                "confidence": c["confidence"],
                 "reason": c["reason"],
                 "action_tip": c["action_tip"],
                 "open_cmd": c["open_cmd"],
@@ -3051,17 +3108,17 @@ class DiskScannerV2:
                 "risk_label": RISK_LABELS["caution"],
                 "reason": c["reason"],
                 "action_tip": c["action_tip"],
-                "days_old": c["days_old"],
+                "days_old": c["last_modified_days"],
                 "open_cmd": c["open_cmd"],
                 "sub_items": c["sub_items"],
             })
 
         return orphan_apps
 
-    def _scan_home_hidden_dirs(self, dir_items: List[Dict[str, Any]]) -> None:
+    def _scan_home_hidden_dirs(self, dir_items: List[Dict[str, Any]], drive_mount: Optional[str] = None) -> None:
         """Tier 2 & 3：并行扫描用户主目录下尚未覆盖的大目录（如 ~/ComfyUI, ~/miniconda3, ~/.cursor 等）。"""
         home = str(Path.home())
-        if self.tier < 2 or not self._walk_time_left() or not os.path.isdir(home):
+        if self.tier < 2 or not self._drive_time_left(drive_mount) or not os.path.isdir(home):
             return
         skip_home_containers = {"Library", "AppData", "Applications", "Public"}
         work_list: List[Tuple[str, str, str]] = []
@@ -3074,12 +3131,14 @@ class DiskScannerV2:
                         continue
                     epath = entry.path
                     enorm = norm_path(epath)
-                    if enorm in self.claimed_paths or enorm in self.skip_exact_paths:
-                        continue
-                    self.claimed_paths.add(enorm)
+                    with self._lock:
+                        if enorm in self.claimed_paths or enorm in self.skip_exact_paths:
+                            continue
+                        self.claimed_paths.add(enorm)
                     work_list.append((epath, enorm, entry.name))
                 except OSError:
-                    self.skipped_permission_count += 1
+                    with self._lock:
+                        self.skipped_permission_count += 1
         except OSError:
             return
 
@@ -3088,7 +3147,7 @@ class DiskScannerV2:
 
         def _worker(item: Tuple[str, str, str]) -> Optional[Dict[str, Any]]:
             epath, enorm, ename = item
-            if not self._walk_time_left():
+            if not self._drive_time_left(drive_mount):
                 return None
             sz, fcount, sub_items = self.scan_dir_stats(
                 epath,
@@ -3098,6 +3157,7 @@ class DiskScannerV2:
                 record_stale=True,
                 collect_dups=(self.tier >= 3 and not ename.startswith(".")),
                 own_norm=enorm,
+                drive_mount=drive_mount,
             )
             if sz < 150 * MB_UNIT:
                 return None
@@ -3157,8 +3217,8 @@ class DiskScannerV2:
                         dir_items.append(res)
 
     def _scan_non_system_drive(self, mount: str, dir_items: List[Dict[str, Any]]) -> None:
-        """扫描非系统盘（如 D:\\、E:\\、/Volumes/SSD）：Tier 1 极速扫回收站+热点+浅层大文件，Tier 2/3 全盘扫顶层大目录。"""
-        if not self._time_left() or not os.path.isdir(mount):
+        """扫描非系统盘（如 D:\\、E:\\、/Volumes/SSD）：带单盘公平时间预算，Tier 1 极速扫回收站+热点，Tier 2/3 并行全盘扫顶层大目录。"""
+        if not self._drive_time_left(mount) or not os.path.isdir(mount):
             return
 
         drive_tag = re.sub(r"[^a-zA-Z0-9]+", "_", mount).strip("_") or "vol"
@@ -3169,38 +3229,46 @@ class DiskScannerV2:
             tpath = os.path.join(mount, tname)
             if os.path.exists(tpath):
                 tnorm = norm_path(tpath)
-                if tnorm not in self.claimed_paths:
+                already = False
+                with self._lock:
+                    if tnorm in self.claimed_paths:
+                        already = True
+                    else:
+                        self.claimed_paths.add(tnorm)
+                if not already:
                     sz, fcount, sub_items = self.scan_dir_stats(
                         tpath,
                         collect_children=True,
                         max_sub_items=6,
                         exclude_claimed=True,
                         record_stale=False,
+                        own_norm=tnorm,
+                        drive_mount=mount,
                     )
-                    self.claimed_paths.add(tnorm)
                     if sz >= 5 * MB_UNIT:
-                        dir_items.append({
-                            "id": f"trash_{drive_tag}",
-                            "name": f"回收站 ({mount})",
-                            "path": tpath,
-                            "drive": mount,
-                            "bytes": sz,
-                            "file_count": fcount,
-                            "category": "trash",
-                            "category_name": CATEGORIES_META["trash"]["name"],
-                            "kind": "trash",
-                            "kind_label": KIND_LABELS["trash"],
-                            "risk": "safe",
-                            "risk_label": RISK_LABELS["safe"],
-                            "reason": f"{mount} 盘里已删除但尚未清空的回收站文件。",
-                            "action_tip": "确认没有误删文件后，清空回收站即可立即释放空间。",
-                            "days_old": None,
-                            "open_cmd": make_open_cmd(tpath, is_file=False),
-                            "sub_items": [
-                                {"name": s["name"], "display_name": s["name"], "path": s["path"], "bytes": s["bytes"], "note": ""}
-                                for s in sub_items
-                            ],
-                        })
+                        with self._lock:
+                            dir_items.append({
+                                "id": f"trash_{drive_tag}",
+                                "name": f"回收站 ({mount})",
+                                "path": tpath,
+                                "drive": mount,
+                                "bytes": sz,
+                                "file_count": fcount,
+                                "category": "trash",
+                                "category_name": CATEGORIES_META["trash"]["name"],
+                                "kind": "trash",
+                                "kind_label": KIND_LABELS["trash"],
+                                "risk": "safe",
+                                "risk_label": RISK_LABELS["safe"],
+                                "reason": f"{mount} 盘里已删除但尚未清空的回收站文件。",
+                                "action_tip": "确认没有误删文件后，清空回收站即可立即释放空间。",
+                                "days_old": None,
+                                "open_cmd": make_open_cmd(tpath, is_file=False),
+                                "sub_items": [
+                                    {"name": s["name"], "display_name": s["name"], "path": s["path"], "bytes": s["bytes"], "note": ""}
+                                    for s in sub_items
+                                ],
+                            })
                 break
 
         # 2. Tier 1: 只扫常见下载/缓存目录 + 浅层扫描大文件
@@ -3208,7 +3276,7 @@ class DiskScannerV2:
             quick_names = ("downloads", "download", "temp", "tmp", "cache", "caches", "迅雷下载", "百度网盘下载")
             try:
                 for entry in os.scandir(mount):
-                    if not self._time_left():
+                    if not self._drive_time_left(mount):
                         break
                     try:
                         if _is_reparse_or_symlink(entry):
@@ -3222,10 +3290,15 @@ class DiskScannerV2:
                             continue
                         if entry.is_file(follow_symlinks=False):
                             st = entry.stat(follow_symlinks=False)
-                            self.total_files_scanned += 1
-                            self._record_large_and_stale(epath, entry.name, st.st_size, st.st_mtime, allow_stale=False)
+                            phys_sz, is_stub = _physical_file_bytes(st)
+                            with self._lock:
+                                self.total_files_scanned += 1
+                            if not is_stub:
+                                self._record_large_and_stale(epath, entry.name, phys_sz, st.st_mtime, allow_stale=False)
                         elif entry.is_dir(follow_symlinks=False):
                             if any(qn in low for qn in quick_names):
+                                with self._lock:
+                                    self.claimed_paths.add(enorm)
                                 sz, fcount, sub_items = self.scan_dir_stats(
                                     epath,
                                     collect_children=True,
@@ -3233,45 +3306,49 @@ class DiskScannerV2:
                                     exclude_claimed=True,
                                     max_depth=4,
                                     record_stale=False,
+                                    own_norm=enorm,
+                                    drive_mount=mount,
                                 )
-                                self.claimed_paths.add(enorm)
                                 if sz >= 20 * MB_UNIT:
                                     is_dl = "download" in low or "下载" in low
                                     cat = "downloads" if is_dl else "cache"
                                     risk = "caution" if is_dl else "safe"
                                     kind = "downloads" if is_dl else "cache"
-                                    dir_items.append({
-                                        "id": f"drv_{drive_tag}_{re.sub(r'[^a-zA-Z0-9]+', '_', entry.name)[:20]}",
-                                        "name": f"{mount} · {entry.name}",
-                                        "path": epath,
-                                        "drive": mount,
-                                        "bytes": sz,
-                                        "file_count": fcount,
-                                        "category": cat,
-                                        "category_name": CATEGORIES_META[cat]["name"],
-                                        "kind": kind,
-                                        "kind_label": KIND_LABELS[kind],
-                                        "risk": risk,
-                                        "risk_label": RISK_LABELS[risk],
-                                        "reason": f"位于 {mount} 的下载或临时缓存目录。",
-                                        "action_tip": "打开核对旧安装包、压缩包和临时缓存后清理。",
-                                        "days_old": None,
-                                        "open_cmd": make_open_cmd(epath, is_file=False),
-                                        "sub_items": [
-                                            {"name": s["name"], "display_name": s["name"], "path": s["path"], "bytes": s["bytes"], "note": ""}
-                                            for s in sub_items
-                                        ],
-                                    })
+                                    with self._lock:
+                                        dir_items.append({
+                                            "id": f"drv_{drive_tag}_{re.sub(r'[^a-zA-Z0-9]+', '_', entry.name)[:20]}",
+                                            "name": f"{mount} · {entry.name}",
+                                            "path": epath,
+                                            "drive": mount,
+                                            "bytes": sz,
+                                            "file_count": fcount,
+                                            "category": cat,
+                                            "category_name": CATEGORIES_META[cat]["name"],
+                                            "kind": kind,
+                                            "kind_label": KIND_LABELS[kind],
+                                            "risk": risk,
+                                            "risk_label": RISK_LABELS[risk],
+                                            "reason": f"位于 {mount} 的下载或临时缓存目录。",
+                                            "action_tip": "打开核对旧安装包、压缩包和临时缓存后清理。",
+                                            "days_old": None,
+                                            "open_cmd": make_open_cmd(epath, is_file=False),
+                                            "sub_items": [
+                                                {"name": s["name"], "display_name": s["name"], "path": s["path"], "bytes": s["bytes"], "note": ""}
+                                                for s in sub_items
+                                            ],
+                                        })
                             else:
                                 # 仅浅扫 2 层收集大文件
-                                self._walk_subtree(epath, exclude_claimed=True, max_depth=2, record_stale=False)
+                                self._walk_subtree(epath, exclude_claimed=True, max_depth=2, record_stale=False, drive_mount=mount)
                     except OSError:
-                        self.skipped_permission_count += 1
+                        with self._lock:
+                            self.skipped_permission_count += 1
             except OSError:
-                self.skipped_permission_count += 1
+                with self._lock:
+                    self.skipped_permission_count += 1
             return
 
-        # 3. Tier 2 & 3：扫描该盘全部顶层目录
+        # 3. Tier 2 & 3：并行扫描该盘全部顶层目录（受该盘公平时间预算约束）
         skip_root_names = {
             "system volume information", "$recycle.bin", "recovery", "config.msi",
             "msocache", "perflogs", ".trashes", ".spotlight-v100", ".fseventsd",
@@ -3280,11 +3357,13 @@ class DiskScannerV2:
         try:
             entries = list(os.scandir(mount))
         except OSError:
-            self.skipped_permission_count += 1
+            with self._lock:
+                self.skipped_permission_count += 1
             return
 
+        dir_tasks: List[Tuple[str, str, str, str]] = []
         for entry in entries:
-            if not self._walk_time_left():
+            if not self._drive_time_left(mount):
                 break
             try:
                 if _is_reparse_or_symlink(entry):
@@ -3294,110 +3373,138 @@ class DiskScannerV2:
                     continue
                 epath = entry.path
                 enorm = norm_path(epath)
-                if enorm in self.claimed_paths or enorm in self.skip_exact_paths:
-                    continue
+                with self._lock:
+                    if enorm in self.claimed_paths or enorm in self.skip_exact_paths:
+                        continue
 
                 if entry.is_file(follow_symlinks=False):
                     st = entry.stat(follow_symlinks=False)
-                    self.total_files_scanned += 1
-                    self._record_large_and_stale(epath, entry.name, st.st_size, st.st_mtime, allow_stale=True)
-                    if self.tier >= 3 and st.st_size >= self.min_dup_bytes:
-                        self._record_dup_candidate(epath, st.st_size, st.st_mtime)
+                    phys_sz, is_stub = _physical_file_bytes(st)
+                    with self._lock:
+                        self.total_files_scanned += 1
+                    if not is_stub:
+                        self._record_large_and_stale(epath, entry.name, phys_sz, st.st_mtime, allow_stale=True)
+                        if self.tier >= 3 and st.st_size >= self.min_dup_bytes:
+                            self._record_dup_candidate(epath, st.st_size, st.st_mtime)
                     continue
 
                 if not entry.is_dir(follow_symlinks=False):
                     continue
-
-                sz, fcount, sub_items = self.scan_dir_stats(
-                    epath,
-                    collect_children=True,
-                    max_sub_items=10,
-                    exclude_claimed=True,
-                    record_stale=True,
-                    collect_dups=(self.tier >= 3 and low not in DUP_SKIP_DIR_NAMES),
-                )
-                self.claimed_paths.add(enorm)
-                if sz < 50 * MB_UNIT:
-                    continue
-
-                info = match_app_knowledge(entry.name)
-                if info:
-                    title, cat, risk, reason, tip = info
-                    title = f"{mount} · {title} ({entry.name})"
-                elif low in ("program files", "program files (x86)", "windowsapps", "applications"):
-                    title = f"{mount} · 已安装软件目录 ({entry.name})"
-                    cat = "apps"
-                    risk = "protected"
-                    reason = f"位于 {mount} 的软件安装目录，请勿直接删除文件夹。"
-                    tip = "如需腾空间请通过系统卸载程序正常卸载不用的软件。"
-                elif "download" in low or "下载" in low:
-                    title = f"{mount} · 下载目录 ({entry.name})"
-                    cat = "downloads"
-                    risk = "caution"
-                    reason = f"位于 {mount} 的下载目录，容易堆积旧安装包和压缩包。"
-                    tip = "按大小排序清理已安装的旧安装包和无用下载文件。"
-                elif "temp" in low or "cache" in low or "缓存" in low:
-                    title = f"{mount} · 缓存/临时目录 ({entry.name})"
-                    cat = "cache"
-                    risk = "safe"
-                    reason = f"位于 {mount} 的临时或缓存文件夹。"
-                    tip = "确认无正在运行的程序占用后可安全清理。"
-                elif any(k in low for k in ("game", "游戏", "steam", "epic", "wegame")):
-                    title = f"{mount} · 游戏目录 ({entry.name})"
-                    cat = "media"
-                    risk = "caution"
-                    reason = f"位于 {mount} 的游戏安装与资源目录，占用体积通常较大。"
-                    tip = "优先在对应游戏平台内卸载长期不玩的游戏。"
-                elif any(k in low for k in ("video", "movie", "影视", "视频", "素材", "photo", "照片", "图片")):
-                    title = f"{mount} · 影音/素材目录 ({entry.name})"
-                    cat = "media"
-                    risk = "caution"
-                    reason = f"位于 {mount} 的视频、照片或创作素材文件夹。"
-                    tip = "排查已完工旧素材或重复拷贝的视频文件，按需归档清理。"
-                elif any(k in low for k in ("backup", "备份", "doc", "工作", "资料", "project", "项目")):
-                    title = f"{mount} · 资料/项目目录 ({entry.name})"
-                    cat = "docs"
-                    risk = "protected"
-                    reason = f"位于 {mount} 的个人工作资料、项目或备份文件夹，默认重点保护。"
-                    tip = "请逐项核对后再手动归档或清理，切勿整目录删除。"
-                else:
-                    title = f"{mount} · {entry.name}"
-                    cat = "other"
-                    risk = "caution"
-                    reason = f"位于 {mount} 根目录的较大文件夹，共含 {fcount} 个文件。"
-                    tip = "展开子目录查看主要占用内容，确认无用后再清理或整理。"
-
-                kind = "downloads" if cat == "downloads" else ("cache" if risk == "safe" else ("protected" if risk == "protected" else "caution_dir"))
-                dir_items.append({
-                    "id": f"drv_{drive_tag}_{re.sub(r'[^a-zA-Z0-9_]+', '_', entry.name)[:24]}",
-                    "name": title,
-                    "path": epath,
-                    "drive": mount,
-                    "bytes": sz,
-                    "file_count": fcount,
-                    "category": cat,
-                    "category_name": CATEGORIES_META[cat]["name"],
-                    "kind": kind,
-                    "kind_label": KIND_LABELS[kind],
-                    "risk": risk,
-                    "risk_label": RISK_LABELS[risk],
-                    "reason": reason,
-                    "action_tip": tip,
-                    "days_old": None,
-                    "open_cmd": make_open_cmd(epath, is_file=False),
-                    "sub_items": [
-                        {
-                            "name": s["name"],
-                            "display_name": (match_app_knowledge(s["name"]) or (s["name"],))[0],
-                            "path": s["path"],
-                            "bytes": s["bytes"],
-                            "note": (match_app_knowledge(s["name"]) or ("", "", "", ""))[3],
-                        }
-                        for s in sub_items
-                    ],
-                })
+                with self._lock:
+                    self.claimed_paths.add(enorm)
+                dir_tasks.append((entry.name, low, epath, enorm))
             except OSError:
-                self.skipped_permission_count += 1
+                with self._lock:
+                    self.skipped_permission_count += 1
+
+        def _scan_root_dir(item: Tuple[str, str, str, str]) -> Optional[Dict[str, Any]]:
+            ename, low, epath, enorm = item
+            if not self._drive_time_left(mount):
+                return None
+            sz, fcount, sub_items = self.scan_dir_stats(
+                epath,
+                collect_children=True,
+                max_sub_items=10,
+                exclude_claimed=True,
+                record_stale=True,
+                collect_dups=(self.tier >= 3 and low not in DUP_SKIP_DIR_NAMES),
+                own_norm=enorm,
+                drive_mount=mount,
+            )
+            if sz < 50 * MB_UNIT:
+                return None
+
+            info = match_app_knowledge(ename)
+            if info:
+                title, cat, risk, reason, tip = info
+                title = f"{mount} · {title} ({ename})"
+            elif low in ("program files", "program files (x86)", "windowsapps", "applications"):
+                title = f"{mount} · 已安装软件目录 ({ename})"
+                cat = "apps"
+                risk = "protected"
+                reason = f"位于 {mount} 的软件安装目录，请勿直接删除文件夹。"
+                tip = "如需腾空间请通过系统卸载程序正常卸载不用的软件。"
+            elif "download" in low or "下载" in low:
+                title = f"{mount} · 下载目录 ({ename})"
+                cat = "downloads"
+                risk = "caution"
+                reason = f"位于 {mount} 的下载目录，容易堆积旧安装包和压缩包。"
+                tip = "按大小排序清理已安装的旧安装包和无用下载文件。"
+            elif "temp" in low or "cache" in low or "缓存" in low:
+                title = f"{mount} · 缓存/临时目录 ({ename})"
+                cat = "cache"
+                risk = "safe"
+                reason = f"位于 {mount} 的临时或缓存文件夹。"
+                tip = "确认无正在运行的程序占用后可安全清理。"
+            elif any(k in low for k in ("game", "游戏", "steam", "epic", "wegame")):
+                title = f"{mount} · 游戏目录 ({ename})"
+                cat = "media"
+                risk = "caution"
+                reason = f"位于 {mount} 的游戏安装与资源目录，占用体积通常较大。"
+                tip = "优先在对应游戏平台内卸载长期不玩的游戏。"
+            elif any(k in low for k in ("video", "movie", "影视", "视频", "素材", "photo", "照片", "图片")):
+                title = f"{mount} · 影音/素材目录 ({ename})"
+                cat = "media"
+                risk = "caution"
+                reason = f"位于 {mount} 的视频、照片或创作素材文件夹。"
+                tip = "排查已完工旧素材或重复拷贝的视频文件，按需归档清理。"
+            elif any(k in low for k in ("backup", "备份", "doc", "工作", "资料", "project", "项目")):
+                title = f"{mount} · 资料/项目目录 ({ename})"
+                cat = "docs"
+                risk = "protected"
+                reason = f"位于 {mount} 的个人工作资料、项目或备份文件夹，默认重点保护。"
+                tip = "请逐项核对后再手动归档或清理，切勿整目录删除。"
+            else:
+                title = f"{mount} · {ename}"
+                cat = "other"
+                risk = "caution"
+                reason = f"位于 {mount} 根目录的较大文件夹，共含 {fcount} 个文件。"
+                tip = "展开子目录查看主要占用内容，确认无用后再清理或整理。"
+
+            kind = "downloads" if cat == "downloads" else ("cache" if risk == "safe" else ("protected" if risk == "protected" else "caution_dir"))
+            return {
+                "id": f"drv_{drive_tag}_{re.sub(r'[^a-zA-Z0-9_]+', '_', ename)[:24]}",
+                "name": title,
+                "path": epath,
+                "drive": mount,
+                "bytes": sz,
+                "file_count": fcount,
+                "category": cat,
+                "category_name": CATEGORIES_META[cat]["name"],
+                "kind": kind,
+                "kind_label": KIND_LABELS[kind],
+                "risk": risk,
+                "risk_label": RISK_LABELS[risk],
+                "reason": reason,
+                "action_tip": tip,
+                "days_old": None,
+                "open_cmd": make_open_cmd(epath, is_file=False),
+                "sub_items": [
+                    {
+                        "name": s["name"],
+                        "display_name": (match_app_knowledge(s["name"]) or (s["name"],))[0],
+                        "path": s["path"],
+                        "bytes": s["bytes"],
+                        "note": (match_app_knowledge(s["name"]) or ("", "", "", ""))[3],
+                    }
+                    for s in sub_items
+                ],
+            }
+
+        if dir_tasks:
+            w = min(max(2, self.max_workers // max(1, len(self.selected_drives))), len(dir_tasks))
+            if w <= 1:
+                for dt in dir_tasks:
+                    res = _scan_root_dir(dt)
+                    if res:
+                        with self._lock:
+                            dir_items.append(res)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=w) as ex:
+                    for res in ex.map(_scan_root_dir, dir_tasks):
+                        if res:
+                            with self._lock:
+                                dir_items.append(res)
 
     def _scan_duplicates_tier3(self) -> List[Dict[str, Any]]:
         """
@@ -3490,6 +3597,9 @@ class DiskScannerV2:
                     "days_old": days_old,
                     "open_cmd": make_open_cmd(fpath, is_file=True),
                 })
+            mtimes = [m for _, m in matched]
+            mod_dates = {f["modified"] for f in file_entries}
+            same_mtime = (len(mod_dates) == 1) or ((max(mtimes) - min(mtimes)) <= 60.0)
             confirmed_groups.append({
                 "id": "",
                 "hash": fh[:16],
@@ -3497,6 +3607,7 @@ class DiskScannerV2:
                 "size_each": sz,
                 "copies": copies,
                 "reclaimable_bytes": reclaimable,
+                "same_mtime": same_mtime,
                 "files": file_entries,
             })
 
@@ -4012,39 +4123,44 @@ class DiskScannerV2:
                     "paths": [x[0] for x in arch_sorted],
                 })
 
-        # 3. 全部重复文件的多余副本（永远保留每组最新副本 files[0]）
+        # 3. 全部重复文件的多余副本（排除 same_mtime==True 的同时间副本，永远保留每组最新副本 files[0]）
         if duplicate_groups:
             dup_remove_paths: List[str] = []
             dup_reclaim = 0
+            eligible_dup_groups = 0
             for g in duplicate_groups:
+                if g.get("same_mtime"):
+                    continue
                 files = g.get("files", [])
                 if len(files) >= 2:
+                    eligible_dup_groups += 1
                     for extra_f in files[1:]:
                         dup_remove_paths.append(extra_f["path"])
                     dup_reclaim += int(g.get("reclaimable_bytes", 0))
             if dup_remove_paths and dup_reclaim >= min_group_bytes:
                 groups.append({
                     "id": "group_all_dups",
-                    "title": f"全部重复文件的多余副本（共 {len(duplicate_groups)} 组，每组保留最新 1 份）",
+                    "title": f"全部重复文件的多余副本（共 {eligible_dup_groups} 组，每组保留最新 1 份）",
                     "count": len(dup_remove_paths),
                     "bytes": dup_reclaim,
                     "risk": "caution",
-                    "reason": f"SHA-256 指纹 100% 一致的 {len(dup_remove_paths)} 个多余副本，自动保留每组最新 1 份。",
+                    "reason": f"SHA-256 指纹 100% 一致的 {len(dup_remove_paths)} 个较旧副本（已自动排除修改时间相同的副本，每组保留最新 1 份）。",
                     "paths": dup_remove_paths,
                 })
 
-        # 4. 全部疑似已卸载软件残留目录
+        # 4. 高置信度（>=60天未改动）疑似已卸载软件残留目录
         if orphan_apps:
-            orph_bytes = sum(int(o.get("bytes", 0)) for o in orphan_apps)
-            if orph_bytes >= min_group_bytes:
+            eligible_orphans = [o for o in orphan_apps if int(o.get("last_modified_days", 0)) >= 60]
+            orph_bytes = sum(int(o.get("bytes", 0)) for o in eligible_orphans)
+            if eligible_orphans and orph_bytes >= min_group_bytes:
                 groups.append({
                     "id": "group_all_orphans",
-                    "title": f"疑似已卸载软件残留目录（共 {len(orphan_apps)} 处）",
-                    "count": len(orphan_apps),
+                    "title": f"长期未动的疑似已卸载软件残留（共 {len(eligible_orphans)} 处，>=60天未动）",
+                    "count": len(eligible_orphans),
                     "bytes": orph_bytes,
                     "risk": "caution",
-                    "reason": "在已安装应用列表中未找到主程序的遗留数据/缓存目录，确认已卸载后可一并移入废纸篓/回收站。",
-                    "paths": [o["path"] for o in orphan_apps],
+                    "reason": "在已安装应用列表中未找到主程序且超过 60 天无变动的遗留目录，确认已卸载后可一并移入废纸篓/回收站。",
+                    "paths": [o["path"] for o in eligible_orphans],
                 })
 
         groups.sort(key=lambda x: x["bytes"], reverse=True)
@@ -4060,20 +4176,39 @@ class DiskScannerV2:
         orphan_apps: List[Dict[str, Any]] = []
         duplicate_groups: List[Dict[str, Any]] = []
 
-        # 1. 若选中了系统主盘：先扫热点目录 -> 再执行 Tier 2/3 孤立残留检测 -> 再扫宽泛容器 -> 再扫主目录隐藏大户
-        if sys_mount in self.selected_drives:
-            hotspots, containers = self._get_system_targets()
-            self._scan_target_list(hotspots, dir_items, min_bytes=5 * MB_UNIT)
-            if self.tier >= 2:
-                orphan_apps = self._scan_orphan_apps(dir_items)
-            self._scan_target_list(containers, dir_items, min_bytes=5 * MB_UNIT)
-            if self.tier >= 2:
-                self._scan_home_hidden_dirs(dir_items)
+        # 多盘公平时间预算分配：多盘并发扫描，防止超大 C:/D: 饿死 E:/F:/Z:
+        num_selected = max(1, len(self.selected_drives))
+        if num_selected > 1:
+            drive_budget = max(12.0, self.walk_deadline_seconds / float(num_selected))
+            for mnt in self.selected_drives:
+                self.drive_deadlines[mnt] = self.start_time + drive_budget
 
-        # 2. 扫描选中的非系统盘（D:\、E:\、/Volumes/SSD 等）
-        for mnt in self.selected_drives:
-            if mnt != sys_mount and self._time_left():
+        def _scan_one_drive(mnt: str) -> List[Dict[str, Any]]:
+            local_orphans: List[Dict[str, Any]] = []
+            if mnt == sys_mount:
+                hotspots, containers = self._get_system_targets()
+                self._scan_target_list(hotspots, dir_items, min_bytes=5 * MB_UNIT, drive_mount=mnt)
+                if self.tier >= 2:
+                    local_orphans = self._scan_orphan_apps(dir_items, drive_mount=mnt)
+                self._scan_target_list(containers, dir_items, min_bytes=5 * MB_UNIT, drive_mount=mnt)
+                if self.tier >= 2:
+                    self._scan_home_hidden_dirs(dir_items, drive_mount=mnt)
+            else:
                 self._scan_non_system_drive(mnt, dir_items)
+            return local_orphans
+
+        # 1 & 2. 单盘直扫，多盘交错并发扫描（各盘均立即启动且共享公平预算）
+        if len(self.selected_drives) <= 1:
+            for mnt in self.selected_drives:
+                res_orphans = _scan_one_drive(mnt)
+                if res_orphans:
+                    orphan_apps.extend(res_orphans)
+        else:
+            drv_workers = min(len(self.selected_drives), 4)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=drv_workers) as ex:
+                for res_orphans in ex.map(_scan_one_drive, self.selected_drives):
+                    if res_orphans:
+                        orphan_apps.extend(res_orphans)
 
         # 3. 扫描显式指定的额外目录（来自 --extra-dir 或 --drives 中的子目录）
         all_extras = list(self.extra_targets_from_drives)
@@ -4128,6 +4263,17 @@ class DiskScannerV2:
 
         # 6. 构建预聚合可一键安全清理分组（action_groups）
         action_groups = self._build_action_groups(orphan_apps=orphan_apps, duplicate_groups=duplicate_groups)
+
+        # 更新每个盘符的扫描完成状态与已扫大项数（供 AI 与用户直观核实覆盖度）
+        for d in self.disks:
+            mnt = d["mount"]
+            d["scanned_items_count"] = sum(1 for it in dir_items if it.get("drive") == mnt)
+            if not d.get("scanned"):
+                d["scan_status"] = "not_selected"
+            elif mnt in self.drive_timed_out or self.timed_out:
+                d["scan_status"] = "partial_timeout"
+            else:
+                d["scan_status"] = "complete"
 
         # 排序互斥目录项
         dir_items.sort(key=lambda x: x["bytes"], reverse=True)
@@ -4334,9 +4480,13 @@ class DiskScannerV2:
         # 重复文件组作为可回收行并入总表
         for g in duplicate_groups:
             first_f = g["files"][0]
+            is_same_mt = bool(g.get("same_mtime", False))
             sub_copies = []
             for idx_f, f in enumerate(g["files"]):
-                note = f"最新副本（{f['modified']}，建议保留）" if idx_f == 0 else f"重复副本（{f['modified']}，可考虑清理）"
+                if is_same_mt:
+                    note = f"同时间戳副本（{f['modified']}，请按所在路径人工选择留哪份）"
+                else:
+                    note = f"最新副本（{f['modified']}，建议保留）" if idx_f == 0 else f"重复副本（{f['modified']}，可考虑清理）"
                 sub_copies.append({
                     "name": os.path.basename(f["path"]),
                     "display_name": f["path"],
@@ -4344,6 +4494,11 @@ class DiskScannerV2:
                     "bytes": g["size_each"],
                     "note": note,
                 })
+            tip_text = (
+                "各副本修改时间完全一致，请展开核对所在文件夹路径，手动决定保留哪份后再清理其余副本。"
+                if is_same_mt
+                else "展开查看全部副本路径，保留 1 份位置最规范或最新的，其余副本可放心删除。"
+            )
             master_table.append({
                 "id": g["id"],
                 "name": f"重复文件：{g['file_name']}（共 {g['copies']} 份）",
@@ -4358,7 +4513,7 @@ class DiskScannerV2:
                 "risk": "caution",
                 "risk_label": RISK_LABELS["caution"],
                 "reason": f"通过 SHA-256 指纹确认存在 {g['copies']} 份完全一致的副本（单份 {fmt_size(g['size_each'])}），仅留 1 份可净省 {fmt_size(g['reclaimable_bytes'])}。",
-                "action_tip": "展开查看全部副本路径，保留 1 份位置最规范或最新的，其余副本可放心删除。",
+                "action_tip": tip_text,
                 "days_old": max(f["days_old"] for f in g["files"]),
                 "open_cmd": first_f["open_cmd"],
                 "sub_items": sub_copies,
@@ -4624,6 +4779,8 @@ def build_ai_brief(data: Dict[str, Any]) -> Dict[str, Any]:
             "app_name": _short_name(o["app_name"], 26),
             "path": _short_p(o["path"], 42),
             "bytes": o["bytes"],
+            "last_modified_days": o.get("last_modified_days"),
+            "confidence": o.get("confidence", "medium"),
         }
         for o in data.get("orphan_apps", [])[:6]
     ]
@@ -4637,6 +4794,7 @@ def build_ai_brief(data: Dict[str, Any]) -> Dict[str, Any]:
             "size_each": g["size_each"],
             "copies": g["copies"],
             "reclaimable_bytes": g["reclaimable_bytes"],
+            "same_mtime": bool(g.get("same_mtime", False)),
             "keep_path": _short_p(files[0]["path"], 38) if files else "",
         })
 
@@ -4671,6 +4829,8 @@ def build_ai_brief(data: Dict[str, Any]) -> Dict[str, Any]:
                 "free_gb": round(d["free_bytes"] / gb, 1),
                 "used_percent": d["used_percent"],
                 "scanned": d.get("scanned", False),
+                "scan_status": d.get("scan_status", "complete" if d.get("scanned") else "not_selected"),
+                "scanned_items_count": int(d.get("scanned_items_count", 0)),
             }
             for d in data.get("disks", [])
         ],

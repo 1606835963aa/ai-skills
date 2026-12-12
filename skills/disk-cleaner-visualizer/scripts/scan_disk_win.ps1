@@ -202,13 +202,15 @@ function Get-AllReadyDrives {
                 }
             }
             $list.Add([ordered]@{
-                mount        = ($letter + ":\")
-                label        = $lbl
-                total_bytes  = $tot
-                used_bytes   = $used
-                free_bytes   = $free
-                used_percent = $pct
-                scanned      = $false
+                mount               = ($letter + ":\")
+                label               = $lbl
+                total_bytes         = $tot
+                used_bytes          = $used
+                free_bytes          = $free
+                used_percent        = $pct
+                scanned             = $false
+                scan_status         = "not_selected"
+                scanned_items_count = 0
             })
         } catch {}
     }
@@ -283,6 +285,56 @@ if ($rawDrives.Equals("ALL", [System.StringComparison]::OrdinalIgnoreCase)) {
 }
 
 $ScanSysDrive = $SelectedDriveSet.Contains($SysDrive)
+
+# 多盘公平时间预算：防止巨大的 C/D 盘耗尽全部时间饿死 E/F/Z 等其他盘
+$DriveBudgetSec = if ($SelectedDrives.Count -gt 1) {
+    [math]::Max(12.0, [double]([int]($ScanPhaseTimeout / [math]::Max(1, $SelectedDrives.Count))))
+} else {
+    $ScanPhaseTimeout
+}
+$DriveStartTimes = @{}
+$DriveTimedOut = @{}
+$DriveItemCounts = @{}
+foreach ($dm in $SelectedDrives) {
+    $DriveTimedOut[$dm] = $false
+    $DriveItemCounts[$dm] = 0
+}
+foreach ($d in $Disks) {
+    if ($d.scanned) { $d.scan_status = "complete" }
+}
+
+function Start-DriveClock([string]$drvMount) {
+    if (-not $DriveStartTimes.ContainsKey($drvMount)) {
+        $DriveStartTimes[$drvMount] = Get-Date
+    }
+}
+
+function Get-DriveRemainingMs([string]$drvMount) {
+    $globalRem = ($ScanPhaseTimeout - ((Get-Date) - $StartTime).TotalSeconds)
+    if ($SelectedDrives.Count -gt 1) {
+        Start-DriveClock $drvMount
+        $drvElapsed = ((Get-Date) - $DriveStartTimes[$drvMount]).TotalSeconds
+        $drvRem = ($DriveBudgetSec - $drvElapsed)
+        if ($drvRem -lt $globalRem) { $globalRem = $drvRem }
+    }
+    return [int]([math]::Max(500.0, ($globalRem * 1000.0)))
+}
+
+function Test-DriveBudget([string]$drvMount) {
+    if (-not (Test-TimeLeft $ScanPhaseTimeout)) {
+        $DriveTimedOut[$drvMount] = $true
+        return $false
+    }
+    if ($SelectedDrives.Count -gt 1) {
+        Start-DriveClock $drvMount
+        $drvElapsed = ((Get-Date) - $DriveStartTimes[$drvMount]).TotalSeconds
+        if ($drvElapsed -ge $DriveBudgetSec) {
+            $DriveTimedOut[$drvMount] = $true
+            return $false
+        }
+    }
+    return $true
+}
 
 # ==============================================================================
 # 全局扫描状态与辅助函数
@@ -891,12 +943,13 @@ function Record-FileSignalRaw([string]$name, [string]$full, [int64]$sz, [datetim
             $script:DupCandidateCount++
             $daysOld = [math]::Max(0, [int](((Get-Date) - $lastWrite).TotalDays))
             $entry = [ordered]@{
-                name     = $name
-                path     = $full
-                drive    = (Get-DriveMount $full)
-                bytes    = $sz
-                modified = $lastWrite.ToString("yyyy-MM-dd")
-                days_old = $daysOld
+                name        = $name
+                path        = $full
+                drive       = (Get-DriveMount $full)
+                bytes       = $sz
+                modified    = $lastWrite.ToString("yyyy-MM-dd")
+                mtime_ticks = [int64]$lastWrite.Ticks
+                days_old    = $daysOld
             }
             if (-not $SizeBuckets.ContainsKey($sz)) {
                 $SizeBuckets[$sz] = New-Object 'System.Collections.Generic.List[object]'
@@ -912,8 +965,9 @@ function Record-FileSignals([System.IO.FileInfo]$fi, [int64]$sz) {
 }
 
 function Walk-Subtree([string]$dirPath, [int]$maxDepth = -1) {
+    $drvM = Get-DriveMount $dirPath
     if ($script:UseFastEngine) {
-        $remMs = [int]([math]::Max(1000.0, ($ScanPhaseTimeout - ((Get-Date) - $StartTime).TotalSeconds) * 1000.0))
+        $remMs = Get-DriveRemainingMs $drvM
         try {
             $fastRes = [DiskCleanerV3.FastWinScanner]::ScanDirectory(
                 $dirPath, $ClaimedPaths, $ProtectedPrefixes,
@@ -922,7 +976,10 @@ function Walk-Subtree([string]$dirPath, [int]$maxDepth = -1) {
             )
             $script:TotalFilesScanned += [int64]$fastRes.TotalFiles
             $script:SkippedCount += [int]$fastRes.SkippedCount
-            if ($fastRes.TimedOut) { $script:TimedOut = $true }
+            if ($fastRes.TimedOut) {
+                $DriveTimedOut[$drvM] = $true
+                if ($SelectedDrives.Count -le 1) { $script:TimedOut = $true }
+            }
             foreach ($lf in $fastRes.LargeFiles) { Record-FileSignalRaw $lf.Name $lf.Path $lf.Size $lf.LastWriteTime }
             foreach ($df in $fastRes.DupCandidates) { Record-FileSignalRaw $df.Name $df.Path $df.Size $df.LastWriteTime }
             return @{ bytes = [int64]$fastRes.TotalBytes; files = [int64]$fastRes.TotalFiles }
@@ -937,7 +994,7 @@ function Walk-Subtree([string]$dirPath, [int]$maxDepth = -1) {
 
     while ($stack.Count -gt 0) {
         $checks++
-        if (($checks % 120) -eq 0 -and -not (Test-TimeLeft $ScanPhaseTimeout)) { break }
+        if (($checks % 120) -eq 0 -and -not (Test-DriveBudget $drvM)) { break }
         $node = $stack.Pop()
         $curr = $node.path
         $depth = $node.depth
@@ -991,8 +1048,9 @@ function Scan-TargetDir([string]$rootPath, [int]$maxSubs = 10, [int]$maxDepth = 
         }
     }
 
+    $drvM = Get-DriveMount $rootPath
     if ($script:UseFastEngine) {
-        $remMs = [int]([math]::Max(1000.0, ($ScanPhaseTimeout - ((Get-Date) - $StartTime).TotalSeconds) * 1000.0))
+        $remMs = Get-DriveRemainingMs $drvM
         try {
             $fastRes = [DiskCleanerV3.FastWinScanner]::ScanDirectory(
                 $rootPath, $ClaimedPaths, $ProtectedPrefixes,
@@ -1001,7 +1059,10 @@ function Scan-TargetDir([string]$rootPath, [int]$maxSubs = 10, [int]$maxDepth = 
             )
             $script:TotalFilesScanned += [int64]$fastRes.TotalFiles
             $script:SkippedCount += [int]$fastRes.SkippedCount
-            if ($fastRes.TimedOut) { $script:TimedOut = $true }
+            if ($fastRes.TimedOut) {
+                $DriveTimedOut[$drvM] = $true
+                if ($SelectedDrives.Count -le 1) { $script:TimedOut = $true }
+            }
             foreach ($lf in $fastRes.LargeFiles) { Record-FileSignalRaw $lf.Name $lf.Path $lf.Size $lf.LastWriteTime }
             foreach ($df in $fastRes.DupCandidates) { Record-FileSignalRaw $df.Name $df.Path $df.Size $df.LastWriteTime }
             $fastSubs = New-Object 'System.Collections.Generic.List[object]'
@@ -1104,9 +1165,29 @@ function Normalize-AppToken([string]$s) {
 $OrphanApps = New-Object 'System.Collections.Generic.List[object]'
 $OrphanBaseItems = New-Object 'System.Collections.Generic.List[object]'
 
+function Get-DirLastModifiedDays([System.IO.DirectoryInfo]$di) {
+    $newest = $di.LastWriteTime
+    $checked = 0
+    try {
+        foreach ($f in $di.EnumerateFiles()) {
+            $checked++
+            if ($f.LastWriteTime -gt $newest) { $newest = $f.LastWriteTime }
+            if ($checked -ge 150) { break }
+        }
+    } catch {}
+    try {
+        foreach ($sd in $di.EnumerateDirectories()) {
+            $checked++
+            if ($sd.LastWriteTime -gt $newest) { $newest = $sd.LastWriteTime }
+            if ($checked -ge 200) { break }
+        }
+    } catch {}
+    return [math]::Max(0, [int](((Get-Date) - $newest).TotalDays))
+}
+
 function Detect-OrphanApps {
     if (-not $ScanSysDrive) { return }
-    if (-not (Test-TimeLeft $ScanPhaseTimeout)) { return }
+    if (-not (Test-DriveBudget $SysDrive)) { return }
 
     # 1. 收集系统已安装软件的注册表名称、发布者、安装目录与 Program Files 文件夹
     $installedRaw = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -1246,20 +1327,27 @@ function Detect-OrphanApps {
                     }
                     if ($matched) { continue }
 
+                    # 保护绿色/免安装常用软件：近 30 天内有修改活动的一律不判为卸载残留
+                    $lastModDays = Get-DirLastModifiedDays $d
+                    if ($lastModDays -lt 30) { continue }
+                    $confLevel = if ($lastModDays -ge 90) { "high" } else { "medium" }
+
                     # 测量体积，只保留 >= 30MB 的明显疑似残留
                     $st = Walk-Subtree $d.FullName
                     if ($st.bytes -ge $minOrphanBytes) {
                         $kInfo = Match-AppKnowledge $fname
                         $friendlyName = if ($null -ne $kInfo) { "$($kInfo.name) ($fname)" } else { $fname }
                         $rawOrphans.Add([ordered]@{
-                            app_name   = $friendlyName
-                            raw_name   = $fname
-                            root_label = $sr.label
-                            path       = $d.FullName
-                            norm_path  = $dn
-                            drive      = (Get-DriveMount $d.FullName)
-                            bytes      = [int64]$st.bytes
-                            file_count = [int]$st.files
+                            app_name           = $friendlyName
+                            raw_name           = $fname
+                            root_label         = $sr.label
+                            path               = $d.FullName
+                            norm_path          = $dn
+                            drive              = (Get-DriveMount $d.FullName)
+                            bytes              = [int64]$st.bytes
+                            file_count         = [int]$st.files
+                            last_modified_days = [int]$lastModDays
+                            confidence         = $confLevel
                         })
                     }
                 } catch { $script:SkippedCount++ }
@@ -1273,18 +1361,21 @@ function Detect-OrphanApps {
         $idx++
         $oid = "orphan_$idx"
         [void]$ClaimedPaths.Add($o.norm_path)
-        $reason = "在 $($o.root_label) 中发现的疑似已卸载软件残留目录（系统已安装应用列表与 Program Files 中均未找到匹配程序）。"
-        $tip = "先确认电脑里已不再使用「$($o.raw_name)」这款软件（也不是免安装绿色工具），确认后即可放心删除该残留目录。"
+        $confText = if ($o.confidence -eq "high") { "高置信度 · 已闲置 $($o.last_modified_days) 天" } else { "中置信度 · 已闲置 $($o.last_modified_days) 天（请确认非免安装绿色软件）" }
+        $reason = "在 $($o.root_label) 中发现的疑似已卸载软件残留目录（系统已安装列表与 Program Files 中未找到匹配；$confText）。"
+        $tip = "先确认电脑里已不再使用「$($o.raw_name)」这款软件（也不是免安装绿色工具），确认后即可放心移入回收站。"
         $openCmd = ('explorer "{0}"' -f $o.path)
         $OrphanApps.Add([ordered]@{
-            id         = $oid
-            app_name   = $o.app_name
-            path       = $o.path
-            drive      = $o.drive
-            bytes      = $o.bytes
-            reason     = $reason
-            action_tip = $tip
-            open_cmd   = $openCmd
+            id                 = $oid
+            app_name           = $o.app_name
+            path               = $o.path
+            drive              = $o.drive
+            bytes              = $o.bytes
+            last_modified_days = [int]$o.last_modified_days
+            confidence         = $o.confidence
+            reason             = $reason
+            action_tip         = $tip
+            open_cmd           = $openCmd
         })
         $OrphanBaseItems.Add([ordered]@{
             id            = $oid
@@ -1301,7 +1392,7 @@ function Detect-OrphanApps {
             risk_label    = $RiskLabels["caution"]
             reason        = $reason
             action_tip    = $tip
-            days_old      = $null
+            days_old      = [int]$o.last_modified_days
             open_cmd      = $openCmd
             sub_items     = @()
         })
@@ -1369,9 +1460,10 @@ if ($ScanSysDrive) {
 $BaseItems = New-Object 'System.Collections.Generic.List[object]'
 
 function Add-ScannedTarget([hashtable]$t, [int]$maxDepth = -1) {
-    if (-not (Test-TimeLeft $ScanPhaseTimeout)) { return }
     $p = $t.path
     if ([string]::IsNullOrEmpty($p) -or -not (Test-Path -LiteralPath $p)) { return }
+    $drv = Get-DriveMount $p
+    if (-not (Test-DriveBudget $drv)) { return }
     $np = Get-NormPath $p
     if ($ClaimedPaths.Contains($np)) { return }
 
@@ -1383,7 +1475,6 @@ function Add-ScannedTarget([hashtable]$t, [int]$maxDepth = -1) {
     $isFile = Test-Path -LiteralPath $p -PathType Leaf
     $openCmd = if ($isFile) { ('explorer /select,"{0}"' -f $p) } else { ('explorer "{0}"' -f $p) }
     $kind = if ($t.ContainsKey("kind")) { $t.kind } else { "caution_dir" }
-    $drv = Get-DriveMount $p
 
     $subsArr = if ($null -eq $res.subs) { @() } else { @($res.subs) }
 
@@ -1444,7 +1535,11 @@ foreach ($sn in @('$Recycle.Bin', 'System Volume Information', 'Recovery', 'Conf
 
 foreach ($drvMount in $SelectedDrives) {
     if ($drvMount.Equals($SysDrive, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-    if (-not (Test-TimeLeft $ScanPhaseTimeout)) { break }
+    if (-not (Test-TimeLeft $ScanPhaseTimeout)) {
+        $DriveTimedOut[$drvMount] = $true
+        continue
+    }
+    Start-DriveClock $drvMount
     $drvLetter = $drvMount.Substring(0, 1).ToUpper()
 
     try {
@@ -1452,8 +1547,9 @@ foreach ($drvMount in $SelectedDrives) {
 
         # 扫描盘根目录下的散落超大单文件
         foreach ($rf in $drvDi.EnumerateFiles()) {
-            if (-not (Test-TimeLeft $ScanPhaseTimeout)) { break }
+            if (-not (Test-DriveBudget $drvMount)) { break }
             try {
+                if (Test-IsCloudPlaceholder $rf) { continue }
                 $sz = [int64]$rf.Length
                 $script:TotalFilesScanned++
                 if ($sz -ge $MinLargeBytes -or ($Tier -eq 3 -and $sz -ge $MinDupBytes)) {
@@ -1474,7 +1570,7 @@ foreach ($drvMount in $SelectedDrives) {
 
         $dirIdx = 0
         foreach ($rd in $rootDirs) {
-            if (-not (Test-TimeLeft $ScanPhaseTimeout)) { break }
+            if (-not (Test-DriveBudget $drvMount)) { break }
             $dirIdx++
             # 第 1 档仅对非系统盘做浅层快速探测 (depth=2) 揪大文件和明显缓存；第 2/3 档完整深度扫描
             $depthCap = if ($Tier -eq 1) { 2 } else { -1 }
@@ -1621,7 +1717,14 @@ if ($Tier -eq 3 -and $SizeBuckets.Count -gt 0 -and (Test-TimeLeft)) {
                     $copies = [int]$fl.Count
                     $reclaim = [int64]($szEach * ($copies - 1))
                     $sortedCopies = New-Object 'System.Collections.Generic.List[object]'
-                    foreach ($cf in ($fl | Sort-Object -Property modified -Descending)) {
+                    $minTicks = [int64]::MaxValue
+                    $maxTicks = [int64]::MinValue
+                    $uniqueDates = New-Object 'System.Collections.Generic.HashSet[string]'
+                    foreach ($cf in ($fl | Sort-Object -Property mtime_ticks -Descending)) {
+                        $tVal = if ($cf.Contains("mtime_ticks")) { [int64]$cf.mtime_ticks } else { [int64]0 }
+                        if ($tVal -lt $minTicks) { $minTicks = $tVal }
+                        if ($tVal -gt $maxTicks) { $maxTicks = $tVal }
+                        [void]$uniqueDates.Add([string]$cf.modified)
                         $sortedCopies.Add([ordered]@{
                             path     = $cf.path
                             drive    = $cf.drive
@@ -1630,12 +1733,15 @@ if ($Tier -eq 3 -and $SizeBuckets.Count -gt 0 -and (Test-TimeLeft)) {
                             open_cmd = ('explorer /select,"{0}"' -f $cf.path)
                         })
                     }
+                    $diffSec = if ($minTicks -le $maxTicks) { ([double]($maxTicks - $minTicks)) / 10000000.0 } else { 999999.0 }
+                    $isSameMtime = ($diffSec -le 60.0) -or ($uniqueDates.Count -le 1)
                     $rawDupGroups.Add([ordered]@{
                         hash              = $fkv.Key
                         file_name         = $fl[0].name
                         size_each         = $szEach
                         copies            = $copies
                         reclaimable_bytes = $reclaim
+                        same_mtime        = [bool]$isSameMtime
                         files             = $sortedCopies.ToArray()
                     })
                 }
@@ -1655,6 +1761,7 @@ if ($Tier -eq 3 -and $SizeBuckets.Count -gt 0 -and (Test-TimeLeft)) {
             size_each         = $dg.size_each
             copies            = $dg.copies
             reclaimable_bytes = $dg.reclaimable_bytes
+            same_mtime        = [bool]$dg.same_mtime
             files             = @($dg.files)
         })
     }
@@ -2222,13 +2329,16 @@ function Build-ActionGroups {
         })
     }
 
-    # 3) group_all_dups: 所有重复文件组的多余副本（始终保留每组索引 0 的最新一份）
+    # 3) group_all_dups: 所有重复文件组的多余副本（始终保留每组索引 0 的最新一份；跳过时间戳完全一致的 same_mtime 组避免盲删）
     if ($DuplicateGroups.Count -gt 0) {
         $dupPaths = New-Object 'System.Collections.Generic.List[string]'
         $dupNames = New-Object 'System.Collections.Generic.List[string]'
         [int64]$dupBytes = 0
+        $autoDupGroupsCount = 0
         foreach ($dg in $DuplicateGroups) {
             if ($null -eq $dg.files -or $dg.files.Count -lt 2) { continue }
+            if ($dg.same_mtime -eq $true) { continue }
+            $autoDupGroupsCount++
             $dupNames.Add($dg.file_name)
             for ($ci = 1; $ci -lt $dg.files.Count; $ci++) {
                 $dupPaths.Add([string]$dg.files[$ci].path)
@@ -2238,23 +2348,24 @@ function Build-ActionGroups {
         if ($dupPaths.Count -gt 0 -and $dupBytes -ge $minGroupBytes) {
             $ActionGroups.Add([ordered]@{
                 id           = "group_all_dups"
-                title        = ("全部重复文件多余副本 ({0} 组共 {1} 份)" -f $DuplicateGroups.Count, $dupPaths.Count)
+                title        = ("明确有新旧之分的重复副本 ({0} 组共 {1} 份)" -f $autoDupGroupsCount, $dupPaths.Count)
                 count        = $dupPaths.Count
                 bytes        = $dupBytes
                 risk         = "caution"
-                reason       = "SHA-256 指纹完全一致的冗余副本，执行清理时自动保留每组最新的一份，仅将多余副本移入回收站。"
+                reason       = "SHA-256 指纹完全一致且存在明确新旧修改时间的冗余副本（已自动排除修改时间相同的组），清理时保留最新一份，仅将旧副本移入回收站。"
                 paths        = $dupPaths.ToArray()
                 sample_names = @($dupNames | Select-Object -First 5)
             })
         }
     }
 
-    # 4) group_all_orphans: 全部疑似已卸载软件残留目录
+    # 4) group_all_orphans: 仅纳入闲置 >= 60 天的较高置信度软件残留目录（避免误打包绿色/免安装工具）
     if ($OrphanApps.Count -gt 0) {
         $orphPaths = New-Object 'System.Collections.Generic.List[string]'
         $orphNames = New-Object 'System.Collections.Generic.List[string]'
         [int64]$orphBytes = 0
         foreach ($oa in $OrphanApps) {
+            if ([int]$oa.last_modified_days -lt 60) { continue }
             $orphPaths.Add([string]$oa.path)
             $orphNames.Add([string]$oa.app_name)
             $orphBytes += [int64]$oa.bytes
@@ -2262,11 +2373,11 @@ function Build-ActionGroups {
         if ($orphPaths.Count -gt 0 -and $orphBytes -ge $minGroupBytes) {
             $ActionGroups.Add([ordered]@{
                 id           = "group_all_orphans"
-                title        = ("疑似已卸载软件残留合集 ({0} 个)" -f $orphPaths.Count)
+                title        = ("长期闲置疑似卸载软件残留 ({0} 个，闲置 >= 60 天)" -f $orphPaths.Count)
                 count        = $orphPaths.Count
                 bytes        = $orphBytes
                 risk         = "caution"
-                reason       = "交叉比对系统已安装应用列表后发现的 AppData/ProgramData 疑似残留目录，确认不再使用后可一键移入回收站。"
+                reason       = "交叉比对系统已安装应用列表且已连续 60 天以上无任何修改的 AppData/ProgramData 疑似残留目录，确认不再使用后可一键移入回收站。"
                 paths        = $orphPaths.ToArray()
                 sample_names = @($orphNames | Select-Object -First 5)
             })
@@ -2282,6 +2393,27 @@ Build-ActionGroups
 # ==============================================================================
 # 6. 汇总统计、分类、Treemap、Top 6、统一总表 (master_table)
 # ==============================================================================
+# 统计各盘已扫描项目数并写回 disks[] 的 scan_status / scanned_items_count
+foreach ($it in $BaseItems) {
+    $dKey = $it.drive
+    if (-not $DriveItemCounts.ContainsKey($dKey)) { $DriveItemCounts[$dKey] = 0 }
+    $DriveItemCounts[$dKey]++
+}
+foreach ($d in $Disks) {
+    if (-not $d.scanned) {
+        $d.scan_status = "not_selected"
+        $d.scanned_items_count = 0
+    } else {
+        $d.scanned_items_count = if ($DriveItemCounts.ContainsKey($d.mount)) { [int]$DriveItemCounts[$d.mount] } else { 0 }
+        if ($DriveTimedOut.ContainsKey($d.mount) -and $DriveTimedOut[$d.mount]) {
+            $d.scan_status = "partial_timeout"
+            $script:TimedOut = $true
+        } else {
+            $d.scan_status = "complete"
+        }
+    }
+}
+
 $SortedBase = New-Object 'System.Collections.Generic.List[object]'
 foreach ($it in ($BaseItems | Sort-Object -Property bytes -Descending)) {
     if ($null -ne $it) { $SortedBase.Add($it) }
@@ -2947,11 +3079,13 @@ if (-not [string]::IsNullOrWhiteSpace($BriefOut)) {
     foreach ($oa in ($OrphanApps | Select-Object -First 10)) {
         if ($null -eq $oa) { continue }
         $topOrph.Add([ordered]@{
-            id       = $oa.id
-            app_name = $oa.app_name
-            path     = $oa.path
-            drive    = $oa.drive
-            bytes    = [int64]$oa.bytes
+            id                 = $oa.id
+            app_name           = $oa.app_name
+            path               = $oa.path
+            drive              = $oa.drive
+            bytes              = [int64]$oa.bytes
+            last_modified_days = [int]$oa.last_modified_days
+            confidence         = $oa.confidence
         })
     }
 
@@ -2965,6 +3099,7 @@ if (-not [string]::IsNullOrWhiteSpace($BriefOut)) {
             size_each         = [int64]$dg.size_each
             copies            = [int]$dg.copies
             reclaimable_bytes = [int64]$dg.reclaimable_bytes
+            same_mtime        = [bool]$dg.same_mtime
             keep_path         = $keepP
         })
     }

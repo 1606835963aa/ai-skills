@@ -210,10 +210,26 @@ foreach ($it in @($srcItems)) {
     $p = [string](Get-Prop $it "path" "")
     $nm = [string](Get-Prop $it "name" (Get-Prop $it "title" $p))
     $b = [int64](Get-Prop $it "bytes" 0L)
-    $risk = ([string](Get-Prop $it "risk" "caution")).ToLower()
-    if (-not $RiskLabels.ContainsKey($risk)) { $risk = "caution" }
-    $cat = ([string](Get-Prop $it "category" "other")).ToLower()
-    if (-not $CategoriesMeta.ContainsKey($cat)) { $cat = "other" }
+    $rawRisk = ([string](Get-Prop $it "risk" "caution")).Trim().ToLower()
+    $dangerSynonyms = @("danger", "critical", "keep", "locked", "do_not_delete", "system", "red")
+    if ($RiskLabels.ContainsKey($rawRisk)) {
+        $risk = $rawRisk
+    } elseif ($rawRisk -in $dangerSynonyms) {
+        $risk = "protected"
+        try { [Console]::Error.WriteLine(("[警告] 项目 '{0}' 的 risk='{1}' 不在标准枚举 (safe|caution|protected) 中，已保守映射为 'protected'。" -f $nm, $rawRisk)) } catch {}
+    } else {
+        $risk = "caution"
+        try { [Console]::Error.WriteLine(("[警告] 项目 '{0}' 的 risk='{1}' 无法识别（有效枚举：safe | caution | protected），已保守默认设为 'caution'。" -f $nm, $rawRisk)) } catch {}
+    }
+    $rawCat = ([string](Get-Prop $it "category" "other")).Trim().ToLower()
+    if ($CategoriesMeta.ContainsKey($rawCat)) {
+        $cat = $rawCat
+    } else {
+        $cat = "other"
+        if (-not [string]::IsNullOrEmpty($rawCat)) {
+            try { [Console]::Error.WriteLine(("[提示] 项目 '{0}' 的 category='{1}' 未在标准分类中，已回退为 'other'。" -f $nm, $rawCat)) } catch {}
+        }
+    }
     $kind = ([string](Get-Prop $it "kind" "")).ToLower()
     if ([string]::IsNullOrEmpty($kind) -or -not $KindLabels.ContainsKey($kind)) {
         if ($cat -eq "trash") { $kind = "trash" }

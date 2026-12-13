@@ -51,6 +51,10 @@ RISK_LABELS = {
     "protected": "千万别动",
 }
 
+DANGER_RISK_SYNONYMS = {
+    "danger", "critical", "keep", "protected", "locked", "do_not_delete", "system", "red",
+}
+
 KIND_LABELS = {
     "cache": "缓存日志",
     "trash": "回收站",
@@ -233,11 +237,34 @@ def normalize_report(model_data: Dict[str, Any], drives_json_path: str = "") -> 
         path = str(raw.get("path", "")).strip()
         name = str(raw.get("name") or raw.get("title") or os.path.basename(path.rstrip("\\/")) or "未命名项").strip()
         sz = max(0, int(raw.get("bytes", 0)))
-        cat = str(raw.get("category", "other")).strip().lower()
-        if cat not in CATEGORIES_META:
+        raw_cat = str(raw.get("category", "")).strip().lower()
+        if not raw_cat:
             cat = "other"
-        risk = str(raw.get("risk", "caution")).strip().lower()
-        if risk not in RISK_LABELS:
+        elif raw_cat in CATEGORIES_META:
+            cat = raw_cat
+        else:
+            print(
+                f'[render_dashboard] 提示：条目 "{name}" 使用了未识别的 category="{raw_cat}"，已归类为 "other"（常用值：{" | ".join(CATEGORIES_META.keys())}）。',
+                file=sys.stderr,
+            )
+            cat = "other"
+
+        raw_risk = str(raw.get("risk", "")).strip().lower()
+        if not raw_risk:
+            risk = "caution"
+        elif raw_risk in RISK_LABELS:
+            risk = raw_risk
+        elif raw_risk in DANGER_RISK_SYNONYMS:
+            print(
+                f'[render_dashboard] 警告：条目 "{name}" 使用了非标准 risk="{raw_risk}"，已保守映射为 "protected"（合法枚举：safe | caution | protected）。',
+                file=sys.stderr,
+            )
+            risk = "protected"
+        else:
+            print(
+                f'[render_dashboard] 警告：条目 "{name}" 使用了未识别的 risk="{raw_risk}"（合法枚举：safe | caution | protected），已保守回退为 "caution"。',
+                file=sys.stderr,
+            )
             risk = "caution"
         kind = str(raw.get("kind", "")).strip().lower()
         if kind not in KIND_LABELS:

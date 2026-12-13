@@ -153,9 +153,19 @@ class ProgressClock:
         self.timeout_seconds = max(0.0, float(timeout_seconds))
         self.timed_out = False
         self.files_scanned = 0
+        self.permission_denied_count = 0
+        self.permission_denied_samples: List[str] = []
+        self._seen_perm_paths: Set[str] = set()
         self._last_beat_ts = self.start_ts
         self._last_beat_files = 0
         self._lock = threading.Lock()
+
+    def record_perm_denied(self, path: str) -> None:
+        with self._lock:
+            self.permission_denied_count += 1
+            if path and path not in self._seen_perm_paths and len(self.permission_denied_samples) < 10:
+                self._seen_perm_paths.add(path)
+                self.permission_denied_samples.append(path)
 
     def time_left(self) -> bool:
         if self.timeout_seconds <= 0:
@@ -549,14 +559,34 @@ def _walk_physical_size(
                             if check_skips and norm_path(ep) in skip_exact:
                                 continue
                             stack.append(ep)
+                    except PermissionError:
+                        clock.record_perm_denied(entry.path)
                     except OSError:
                         pass
+        except PermissionError:
+            clock.record_perm_denied(curr)
         except OSError:
             pass
 
     if batch_files:
         clock.add_files(batch_files, label)
     return total_bytes, total_files, newest_mtime
+
+
+MACOS_ROOT_SKIP_DIRS = ["/System", "/dev", "/Volumes", "/cores", "/net", "/home"]
+
+
+def _root_probe_skips(target_path: str, base_skips: Set[str]) -> Tuple[Set[str], List[str]]:
+    """macOS 直接探查 / 时自动跳过只读系统与外部挂载卷，若显式指定子路径则正常探查。"""
+    skips = set(base_skips)
+    skipped_mounts: List[str] = []
+    if IS_MACOS and os.path.abspath(os.path.expanduser(target_path)) == "/":
+        for sp in MACOS_ROOT_SKIP_DIRS:
+            if os.path.exists(sp):
+                skips.add(norm_path(sp))
+                skips.add(os.path.normcase(sp))
+                skipped_mounts.append(sp)
+    return skips, skipped_mounts
 
 
 def cmd_inspect(
@@ -569,15 +599,21 @@ def cmd_inspect(
 ) -> Dict[str, Any]:
     """核心下钻探针：并行测算目标路径及一级（可选二级）子项物理占用、闲置天数与样例文件。"""
     clock = ProgressClock(timeout_seconds)
-    skip_exact = _get_skip_exact_paths()
+    base_skip_exact = _get_skip_exact_paths()
     now_ts = time.time()
     min_bytes = int(max(0.0, min_mb) * MB_UNIT)
     max_workers = min(8, os.cpu_count() or 4)
+    all_skipped_mounts: List[str] = []
 
     def _inspect_one_dir(root_path: str, cur_depth: int, max_items: int) -> Dict[str, Any]:
         expanded = os.path.abspath(os.path.expanduser(root_path))
         if not os.path.exists(expanded):
             return {"path": expanded, "exists": False, "is_dir": False, "bytes": 0, "size_human": "0 B", "items": []}
+
+        skip_exact, root_skips = _root_probe_skips(expanded, base_skip_exact)
+        for sm in root_skips:
+            if sm not in all_skipped_mounts:
+                all_skipped_mounts.append(sm)
 
         if os.path.isfile(expanded) and not os.path.islink(expanded):
             st = os.stat(expanded)
@@ -598,6 +634,9 @@ def cmd_inspect(
 
         try:
             entries = list(os.scandir(expanded))
+        except PermissionError as exc:
+            clock.record_perm_denied(expanded)
+            return {"path": expanded, "exists": True, "is_dir": True, "permission_denied": True, "error": str(exc), "bytes": 0, "size_human": "0 B", "items": []}
         except OSError as exc:
             return {"path": expanded, "exists": True, "is_dir": True, "error": str(exc), "bytes": 0, "size_human": "0 B", "items": []}
 
@@ -691,7 +730,7 @@ def cmd_inspect(
                     node["children"] = sub_res.get("items", [])
 
         root_iso, root_idle = _mtime_info(newest_mtime, now_ts) if newest_mtime > 0 else ("", 0)
-        return {
+        res_obj: Dict[str, Any] = {
             "path": expanded,
             "exists": True,
             "is_dir": True,
@@ -703,15 +742,23 @@ def cmd_inspect(
             "timed_out": clock.timed_out,
             "items": top_children,
         }
+        if root_skips:
+            res_obj["skipped_mounts"] = root_skips
+        return res_obj
 
     targets_out = [_inspect_one_dir(p, cur_depth=max(1, min(2, depth)), max_items=top_n) for p in paths]
-    return {
+    out_obj: Dict[str, Any] = {
         "os": "macOS" if IS_MACOS else ("Windows" if IS_WINDOWS else platform.system()),
         "unit_base": UNIT_BASE,
         "elapsed_seconds": round(time.monotonic() - clock.start_ts, 2),
         "timed_out": clock.timed_out,
+        "permission_denied_count": clock.permission_denied_count,
+        "permission_denied_samples": clock.permission_denied_samples,
         "targets": targets_out,
     }
+    if all_skipped_mounts:
+        out_obj["skipped_mounts"] = all_skipped_mounts
+    return out_obj
 
 
 def _scan_chat_media_buckets(
@@ -908,6 +955,31 @@ def cmd_caches(drives_arg: str = "ALL", min_mb: float = 5.0, timeout_seconds: fl
         name, cat_hint, path, note, is_chat = sp
         if not clock.time_left():
             return
+        # 优先检查目录本身是否受 macOS TCC / 系统权限拦截，若拦截则显式输出盲区提示而非静默消失
+        if os.path.isdir(path):
+            try:
+                with os.scandir(path) as _probe_it:
+                    next(_probe_it, None)
+            except PermissionError:
+                clock.record_perm_denied(path)
+                with lock:
+                    caches_out.append({
+                        "name": name,
+                        "category_hint": cat_hint,
+                        "path": path,
+                        "drive": _detect_drive_for_path(path, drives),
+                        "bytes": 0,
+                        "size_human": "权限受限",
+                        "file_count": 0,
+                        "mtime_iso": "",
+                        "idle_days": 0,
+                        "permission_denied": True,
+                        "note": f"{note}（受系统隐私/TCC 权限限制无法读取，需授予完全磁盘访问权限或在系统/软件内手动查看）",
+                    })
+                return
+            except OSError:
+                return
+
         if is_chat and os.path.isdir(path):
             sz, fc, mt, subs, bd = _scan_chat_media_buckets(path, name, clock)
             if sz < min_bytes:
@@ -1063,6 +1135,8 @@ def cmd_caches(drives_arg: str = "ALL", min_mb: float = 5.0, timeout_seconds: fl
         "unit_base": UNIT_BASE,
         "elapsed_seconds": round(time.monotonic() - clock.start_ts, 2),
         "timed_out": clock.timed_out,
+        "permission_denied_count": clock.permission_denied_count,
+        "permission_denied_samples": clock.permission_denied_samples,
         "caches": caches_out,
         "hidden_space": hidden_space,
         "chat_breakdown": chat_breakdown,
@@ -1198,8 +1272,12 @@ def cmd_apps(top_n: int = 80, min_mb: float = 10.0, timeout_seconds: float = 0.0
                     if norm_path(entry.path) in skip_exact:
                         continue
                     candidates.append((rlabel, entry.name, entry.path))
+                except PermissionError:
+                    clock.record_perm_denied(entry.path)
                 except OSError:
                     pass
+        except PermissionError:
+            clock.record_perm_denied(rpath)
         except OSError:
             pass
 
@@ -1241,6 +1319,8 @@ def cmd_apps(top_n: int = 80, min_mb: float = 10.0, timeout_seconds: float = 0.0
         "unit_base": UNIT_BASE,
         "elapsed_seconds": round(time.monotonic() - clock.start_ts, 2),
         "timed_out": clock.timed_out,
+        "permission_denied_count": clock.permission_denied_count,
+        "permission_denied_samples": clock.permission_denied_samples,
         "installed_count": len(installed),
         "installed_apps": installed,
         "app_data_dirs": dirs_out[:top_n],
@@ -1256,18 +1336,25 @@ def cmd_large_files(
 ) -> Dict[str, Any]:
     """多线程快速查找指定路径下超过门槛的大文件（可选闲置天数过滤）。"""
     clock = ProgressClock(timeout_seconds)
-    skip_exact = _get_skip_exact_paths()
+    base_skip_exact = _get_skip_exact_paths()
     now_ts = time.time()
     min_bytes = int(max(1.0, min_mb) * MB_UNIT)
     drives = get_drives()["drives"]
     found: List[Dict[str, Any]] = []
     seen_paths: Set[str] = set()
+    all_skipped_mounts: List[str] = []
     lock = threading.Lock()
 
     def _walk_root(root_p: str) -> None:
         exp = os.path.abspath(os.path.expanduser(root_p))
         if not os.path.exists(exp):
             return
+        skip_exact, root_skips = _root_probe_skips(exp, base_skip_exact)
+        if root_skips:
+            with lock:
+                for sm in root_skips:
+                    if sm not in all_skipped_mounts:
+                        all_skipped_mounts.append(sm)
         stack = [exp]
         checks = 0
         batch = 0
@@ -1314,8 +1401,12 @@ def cmd_large_files(
                                 if norm_path(entry.path) in skip_exact:
                                     continue
                                 stack.append(entry.path)
+                        except PermissionError:
+                            clock.record_perm_denied(entry.path)
                         except OSError:
                             pass
+            except PermissionError:
+                clock.record_perm_denied(curr)
             except OSError:
                 pass
         if batch:
@@ -1326,16 +1417,21 @@ def cmd_large_files(
         list(ex.map(_walk_root, paths))
 
     found.sort(key=lambda x: x["bytes"], reverse=True)
-    return {
+    res_lg: Dict[str, Any] = {
         "os": "macOS" if IS_MACOS else ("Windows" if IS_WINDOWS else platform.system()),
         "unit_base": UNIT_BASE,
         "min_mb": min_mb,
         "min_days": min_days,
         "elapsed_seconds": round(time.monotonic() - clock.start_ts, 2),
         "timed_out": clock.timed_out,
+        "permission_denied_count": clock.permission_denied_count,
+        "permission_denied_samples": clock.permission_denied_samples,
         "total_matched": len(found),
         "files": found[:top_n],
     }
+    if all_skipped_mounts:
+        res_lg["skipped_mounts"] = all_skipped_mounts
+    return res_lg
 
 
 def _partial_hash(path: str, size: int) -> Optional[str]:
@@ -1377,18 +1473,25 @@ def cmd_dups(
 ) -> Dict[str, Any]:
     """三阶段精确查重（大小分桶 -> 64KB 首尾哈希 -> 全量 SHA-256），纯客观输出。"""
     clock = ProgressClock(timeout_seconds)
-    skip_exact = _get_skip_exact_paths()
+    base_skip_exact = _get_skip_exact_paths()
     now_ts = time.time()
     min_bytes = int(max(1.0, min_mb) * MB_UNIT)
 
     size_buckets: Dict[int, List[Tuple[str, float]]] = {}
     seen_files: Set[str] = set()
+    all_skipped_mounts: List[str] = []
     lock = threading.Lock()
 
     def _collect_root(root_p: str) -> None:
         exp = os.path.abspath(os.path.expanduser(root_p))
         if not os.path.exists(exp):
             return
+        skip_exact, root_skips = _root_probe_skips(exp, base_skip_exact)
+        if root_skips:
+            with lock:
+                for sm in root_skips:
+                    if sm not in all_skipped_mounts:
+                        all_skipped_mounts.append(sm)
         stack = [exp]
         checks = 0
         batch = 0
@@ -1424,8 +1527,12 @@ def cmd_dups(
                                 if norm_path(entry.path) in skip_exact:
                                     continue
                                 stack.append(entry.path)
+                        except PermissionError:
+                            clock.record_perm_denied(entry.path)
                         except OSError:
                             pass
+            except PermissionError:
+                clock.record_perm_denied(curr)
             except OSError:
                 pass
         if batch:
@@ -1503,24 +1610,51 @@ def cmd_dups(
     for idx, g in enumerate(top_groups, start=1):
         g["id"] = f"dup_{idx}"
 
-    return {
+    res_dup: Dict[str, Any] = {
         "os": "macOS" if IS_MACOS else ("Windows" if IS_WINDOWS else platform.system()),
         "unit_base": UNIT_BASE,
         "min_mb": min_mb,
         "elapsed_seconds": round(time.monotonic() - clock.start_ts, 2),
         "timed_out": clock.timed_out,
+        "permission_denied_count": clock.permission_denied_count,
+        "permission_denied_samples": clock.permission_denied_samples,
         "total_groups": len(groups),
         "groups": top_groups,
     }
+    if all_skipped_mounts:
+        res_dup["skipped_mounts"] = all_skipped_mounts
+    return res_dup
 
 
-def _emit_json(payload: Dict[str, Any], out_file: str) -> None:
+def _emit_json(cmd_name: str, payload: Dict[str, Any], out_file: str, print_full: bool = False) -> None:
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     if out_file:
         op = Path(out_file).expanduser().resolve()
         op.parent.mkdir(parents=True, exist_ok=True)
         op.write_text(text, encoding="utf-8")
-        print(f"已写入探针结果: {op} ({op.stat().st_size:,} B)", file=sys.stderr)
+        if not print_full:
+            parts = [f"[disk_probe:{cmd_name}] 已写入 {op} ({op.stat().st_size:,} B)"]
+            if "drives" in payload:
+                parts.append(f"盘符 {len(payload['drives'])} 个")
+            if "targets" in payload:
+                n_items = sum(len(t.get("items", [])) for t in payload["targets"])
+                parts.append(f"目标 {len(payload['targets'])} 个 · 子项 {n_items} 个")
+            if "caches" in payload:
+                parts.append(f"缓存项 {len(payload['caches'])} 个 · 隐藏黑洞 {len(payload.get('hidden_space', []))} 项")
+            if "app_data_dirs" in payload:
+                parts.append(f"已装应用 {payload.get('installed_count', 0)} 个 · 数据目录 {len(payload['app_data_dirs'])} 个")
+            if "files" in payload:
+                parts.append(f"匹配大文件 {payload.get('total_matched', len(payload['files']))} 个")
+            if "groups" in payload:
+                parts.append(f"重复组 {payload.get('total_groups', len(payload['groups']))} 组")
+            if payload.get("elapsed_seconds") is not None:
+                parts.append(f"耗时 {payload['elapsed_seconds']}s")
+            if payload.get("permission_denied_count", 0) > 0:
+                parts.append(f"权限受限 {payload['permission_denied_count']} 处")
+            if payload.get("skipped_mounts"):
+                parts.append(f"已自动跳过挂载/系统卷: {', '.join(payload['skipped_mounts'])}")
+            print(" | ".join(parts))
+            return
     print(text)
 
 
@@ -1529,7 +1663,8 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_drv = sub.add_parser("drives", help="秒查本机全部磁盘/挂载卷与容量")
-    p_drv.add_argument("--out", default="", help="可选：将 JSON 同时保存到文件")
+    p_drv.add_argument("--out", default="", help="将完整 JSON 写入文件（默认静默，仅在 stdout 输出简短摘要）")
+    p_drv.add_argument("--print", dest="print_full", action="store_true", help="配合 --out 使用时同时在 stdout 输出完整 JSON")
 
     p_ins = sub.add_parser("inspect", help="并行下钻测算指定目录/文件的真实物理大小与内部样例")
     p_ins.add_argument("paths", nargs="+", help="要探查的目录或文件路径")
@@ -1538,19 +1673,22 @@ def main() -> int:
     p_ins.add_argument("--min-mb", type=float, default=5.0, help="最小展示门槛 MB（默认 5）")
     p_ins.add_argument("--sample", type=int, default=6, help="每个子目录采样代表性条目数（默认 6）")
     p_ins.add_argument("--timeout", type=float, default=0.0, help="可选超时秒数（默认 0=不限时）")
-    p_ins.add_argument("--out", default="", help="可选：将 JSON 同时保存到文件")
+    p_ins.add_argument("--out", default="", help="将完整 JSON 写入文件（默认静默，仅输出摘要）")
+    p_ins.add_argument("--print", dest="print_full", action="store_true", help="配合 --out 使用时同时输出完整 JSON")
 
     p_cac = sub.add_parser("caches", help="客观测算常见系统/应用/浏览器/开发/聊天缓存与隐藏空间")
     p_cac.add_argument("--drives", default="ALL", help="ALL 或逗号分隔盘符（默认 ALL，自动跳过网络盘）")
     p_cac.add_argument("--min-mb", type=float, default=5.0, help="最小展示门槛 MB（默认 5）")
     p_cac.add_argument("--timeout", type=float, default=0.0, help="可选超时秒数（默认 0=不限时）")
-    p_cac.add_argument("--out", default="", help="可选：将 JSON 同时保存到文件")
+    p_cac.add_argument("--out", default="", help="将完整 JSON 写入文件（默认静默，仅输出摘要）")
+    p_cac.add_argument("--print", dest="print_full", action="store_true", help="配合 --out 使用时同时输出完整 JSON")
 
     p_app = sub.add_parser("apps", help="客观列举已安装软件与应用数据目录（供模型自行识别残留）")
     p_app.add_argument("--top", type=int, default=80, help="返回最大前 N 个应用数据目录（默认 80）")
     p_app.add_argument("--min-mb", type=float, default=10.0, help="最小展示门槛 MB（默认 10）")
     p_app.add_argument("--timeout", type=float, default=0.0, help="可选超时秒数（默认 0=不限时）")
-    p_app.add_argument("--out", default="", help="可选：将 JSON 同时保存到文件")
+    p_app.add_argument("--out", default="", help="将完整 JSON 写入文件（默认静默，仅输出摘要）")
+    p_app.add_argument("--print", dest="print_full", action="store_true", help="配合 --out 使用时同时输出完整 JSON")
 
     p_lg = sub.add_parser("large-files", help="多线程查找指定路径下的大文件/吃灰文件")
     p_lg.add_argument("paths", nargs="+", help="要扫描的目录路径")
@@ -1558,29 +1696,31 @@ def main() -> int:
     p_lg.add_argument("--min-days", type=int, default=0, help="最小闲置天数（默认 0）")
     p_lg.add_argument("--top", type=int, default=50, help="返回最大前 N 个文件（默认 50）")
     p_lg.add_argument("--timeout", type=float, default=0.0, help="可选超时秒数（默认 0=不限时）")
-    p_lg.add_argument("--out", default="", help="可选：将 JSON 同时保存到文件")
+    p_lg.add_argument("--out", default="", help="将完整 JSON 写入文件（默认静默，仅输出摘要）")
+    p_lg.add_argument("--print", dest="print_full", action="store_true", help="配合 --out 使用时同时输出完整 JSON")
 
     p_dup = sub.add_parser("dups", help="SHA-256 三阶段精确查重（纯客观输出，不做自动删除判断）")
     p_dup.add_argument("paths", nargs="+", help="要查重的目录路径")
     p_dup.add_argument("--min-mb", type=float, default=20.0, help="最小文件体积 MB（默认 20）")
     p_dup.add_argument("--top", type=int, default=50, help="返回最大前 N 组重复文件（默认 50）")
     p_dup.add_argument("--timeout", type=float, default=0.0, help="可选超时秒数（默认 0=不限时）")
-    p_dup.add_argument("--out", default="", help="可选：将 JSON 同时保存到文件")
+    p_dup.add_argument("--out", default="", help="将完整 JSON 写入文件（默认静默，仅输出摘要）")
+    p_dup.add_argument("--print", dest="print_full", action="store_true", help="配合 --out 使用时同时输出完整 JSON")
 
     args = parser.parse_args()
 
     if args.cmd == "drives":
-        _emit_json(get_drives(), args.out)
+        _emit_json("drives", get_drives(), args.out, args.print_full)
     elif args.cmd == "inspect":
-        _emit_json(cmd_inspect(args.paths, args.depth, args.top, args.min_mb, args.sample, args.timeout), args.out)
+        _emit_json("inspect", cmd_inspect(args.paths, args.depth, args.top, args.min_mb, args.sample, args.timeout), args.out, args.print_full)
     elif args.cmd == "caches":
-        _emit_json(cmd_caches(args.drives, args.min_mb, args.timeout), args.out)
+        _emit_json("caches", cmd_caches(args.drives, args.min_mb, args.timeout), args.out, args.print_full)
     elif args.cmd == "apps":
-        _emit_json(cmd_apps(args.top, args.min_mb, args.timeout), args.out)
+        _emit_json("apps", cmd_apps(args.top, args.min_mb, args.timeout), args.out, args.print_full)
     elif args.cmd == "large-files":
-        _emit_json(cmd_large_files(args.paths, args.min_mb, args.min_days, args.top, args.timeout), args.out)
+        _emit_json("large-files", cmd_large_files(args.paths, args.min_mb, args.min_days, args.top, args.timeout), args.out, args.print_full)
     elif args.cmd == "dups":
-        _emit_json(cmd_dups(args.paths, args.min_mb, args.top, args.timeout), args.out)
+        _emit_json("dups", cmd_dups(args.paths, args.min_mb, args.top, args.timeout), args.out, args.print_full)
     return 0
 
 

@@ -29,7 +29,8 @@ param(
     [int]$MinDays = 0,
     [int]$Sample = 6,
     [int]$TimeoutSeconds = 0,
-    [string]$OutFile = ""
+    [string]$OutFile = "",
+    [switch]$PrintJson
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -65,6 +66,23 @@ if ([string]::IsNullOrEmpty($ProgramDataDir)) { $ProgramDataDir = Join-Path $Sys
 $script:TotalFilesScanned = [int64]0
 $script:LastProgressAt = $StartTime
 $script:LastProgressFiles = [int64]0
+$script:PermissionDeniedCount = 0
+$script:PermissionDeniedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:PermissionDeniedSamples = New-Object 'System.Collections.Generic.List[string]'
+
+function Record-PermissionDenied([string]$p) {
+    $script:PermissionDeniedCount++
+    if (-not [string]::IsNullOrWhiteSpace($p) -and $script:PermissionDeniedSamples.Count -lt 10) {
+        if ($script:PermissionDeniedSet.Add($p)) {
+            $script:PermissionDeniedSamples.Add($p)
+        }
+    }
+}
+
+function Test-IsSystemRootTarget([string]$p) {
+    $np = Get-NormPath $p
+    return $np.Equals($SysDrive, [System.StringComparison]::OrdinalIgnoreCase)
+}
 
 function Fmt-Size([int64]$b) {
     if ($b -ge $GB) { return ("{0:N2} GB" -f ($b / $GB)) }
@@ -168,6 +186,11 @@ namespace DiskProbeV2 {
         public long TotalFiles;
         public DateTime NewestWriteTime;
         public bool TimedOut;
+        public int PermissionDeniedCount;
+        public List<string> DeniedSamples;
+        public ProbeDirStat() {
+            DeniedSamples = new List<string>();
+        }
     }
 
     public class WeChatBucketStat {
@@ -232,7 +255,7 @@ namespace DiskProbeV2 {
             try { return DateTime.FromFileTime(ticks); } catch { return DateTime.MinValue; }
         }
 
-        private static void WalkDirInternal(string startDir, Stopwatch sw, long timeoutMs, ref long bytes, ref long files, ref DateTime newest, ref bool timedOut) {
+        private static void WalkDirInternal(string startDir, Stopwatch sw, long timeoutMs, bool skipWinSxS, ref long bytes, ref long files, ref DateTime newest, ref bool timedOut, ref int deniedCount, List<string> deniedSamples) {
             Stack<string> stack = new Stack<string>();
             stack.Push(startDir);
             int checks = 0;
@@ -246,7 +269,14 @@ namespace DiskProbeV2 {
                 string pattern = ToLongPath(curr).TrimEnd('\\') + "\\*";
                 WIN32_FIND_DATAW fd;
                 IntPtr h = FindFirstFileW(pattern, out fd);
-                if (h == INVALID_HANDLE_VALUE) continue;
+                if (h == INVALID_HANDLE_VALUE) {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == 5) {
+                        deniedCount++;
+                        if (deniedSamples != null && deniedSamples.Count < 10) deniedSamples.Add(curr);
+                    }
+                    continue;
+                }
                 try {
                     do {
                         string name = fd.cFileName;
@@ -256,7 +286,9 @@ namespace DiskProbeV2 {
                         DateTime wt = FileTimeToDateTime(fd.ftLastWriteTime);
                         if (wt > newest) newest = wt;
                         if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                            stack.Push(curr.TrimEnd('\\') + "\\" + name);
+                            string childFull = curr.TrimEnd('\\') + "\\" + name;
+                            if (skipWinSxS && childFull.EndsWith("\\Windows\\WinSxS", StringComparison.OrdinalIgnoreCase)) continue;
+                            stack.Push(childFull);
                         } else {
                             if ((attrs & CLOUD_STUB_MASK) != 0) continue;
                             long sz = (((long)fd.nFileSizeHigh) << 32) | (long)fd.nFileSizeLow;
@@ -270,7 +302,7 @@ namespace DiskProbeV2 {
             }
         }
 
-        public static ProbeDirStat MeasureDirectory(string rootPath, int timeoutMs) {
+        public static ProbeDirStat MeasureDirectory(string rootPath, int timeoutMs, bool skipWinSxS) {
             ProbeDirStat res = new ProbeDirStat();
             res.NewestWriteTime = DateTime.MinValue;
             if (string.IsNullOrEmpty(rootPath)) return res;
@@ -281,7 +313,13 @@ namespace DiskProbeV2 {
 
             WIN32_FIND_DATAW fd;
             IntPtr h = FindFirstFileW(pattern, out fd);
-            if (h == INVALID_HANDLE_VALUE) return res;
+            if (h == INVALID_HANDLE_VALUE) {
+                if (Marshal.GetLastWin32Error() == 5) {
+                    res.PermissionDeniedCount++;
+                    res.DeniedSamples.Add(cleanRoot);
+                }
+                return res;
+            }
 
             List<string> subDirs = new List<string>();
             long directBytes = 0;
@@ -297,7 +335,9 @@ namespace DiskProbeV2 {
                     DateTime wt = FileTimeToDateTime(fd.ftLastWriteTime);
                     if (wt > maxWt) maxWt = wt;
                     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                        subDirs.Add(cleanRoot.TrimEnd('\\') + "\\" + name);
+                        string childFull = cleanRoot.TrimEnd('\\') + "\\" + name;
+                        if (skipWinSxS && childFull.EndsWith("\\Windows\\WinSxS", StringComparison.OrdinalIgnoreCase)) continue;
+                        subDirs.Add(childFull);
                     } else {
                         if ((attrs & CLOUD_STUB_MASK) != 0) continue;
                         long sz = (((long)fd.nFileSizeHigh) << 32) | (long)fd.nFileSizeLow;
@@ -312,12 +352,13 @@ namespace DiskProbeV2 {
             long aggBytes = directBytes;
             long aggFiles = directFiles;
             int aggTimedOut = 0;
+            int aggDenied = 0;
             object wtLock = new object();
 
             if (subDirs.Count == 1) {
-                long b = 0; long f = 0; DateTime nw = DateTime.MinValue; bool to = false;
-                WalkDirInternal(subDirs[0], sw, timeoutMs, ref b, ref f, ref nw, ref to);
-                aggBytes += b; aggFiles += f;
+                long b = 0; long f = 0; DateTime nw = DateTime.MinValue; bool to = false; int dc = 0;
+                WalkDirInternal(subDirs[0], sw, timeoutMs, skipWinSxS, ref b, ref f, ref nw, ref to, ref dc, res.DeniedSamples);
+                aggBytes += b; aggFiles += f; aggDenied += dc;
                 if (nw > maxWt) maxWt = nw;
                 if (to) aggTimedOut = 1;
             } else if (subDirs.Count > 1) {
@@ -332,14 +373,19 @@ namespace DiskProbeV2 {
                         Interlocked.Exchange(ref aggTimedOut, 1);
                         return;
                     }
-                    long b = 0; long f = 0; DateTime nw = DateTime.MinValue; bool to = false;
-                    WalkDirInternal(subDirs[idx], sw, timeoutMs, ref b, ref f, ref nw, ref to);
+                    long b = 0; long f = 0; DateTime nw = DateTime.MinValue; bool to = false; int dc = 0;
+                    List<string> localDenied = new List<string>();
+                    WalkDirInternal(subDirs[idx], sw, timeoutMs, skipWinSxS, ref b, ref f, ref nw, ref to, ref dc, localDenied);
                     Interlocked.Add(ref aggBytes, b);
                     Interlocked.Add(ref aggFiles, f);
+                    Interlocked.Add(ref aggDenied, dc);
                     if (to) Interlocked.Exchange(ref aggTimedOut, 1);
-                    if (nw > DateTime.MinValue) {
+                    if (nw > DateTime.MinValue || localDenied.Count > 0) {
                         lock (wtLock) {
                             if (nw > maxWt) maxWt = nw;
+                            for (int di = 0; di < localDenied.Count && res.DeniedSamples.Count < 10; di++) {
+                                res.DeniedSamples.Add(localDenied[di]);
+                            }
                         }
                     }
                 });
@@ -349,13 +395,15 @@ namespace DiskProbeV2 {
             res.TotalFiles = aggFiles;
             res.NewestWriteTime = maxWt;
             res.TimedOut = (aggTimedOut != 0);
+            res.PermissionDeniedCount = aggDenied;
             return res;
         }
 
-        public static List<ProbeFileItem> CollectFilesBySize(string rootPath, long minBytes, int maxResults, int timeoutMs, out long scannedFiles, out bool timedOut) {
+        public static List<ProbeFileItem> CollectFilesBySize(string rootPath, long minBytes, int maxResults, int timeoutMs, bool skipWinSxS, out long scannedFiles, out bool timedOut, out int deniedCount) {
             List<ProbeFileItem> hits = new List<ProbeFileItem>();
             scannedFiles = 0;
             timedOut = false;
+            deniedCount = 0;
             if (string.IsNullOrEmpty(rootPath)) return hits;
 
             Stopwatch sw = Stopwatch.StartNew();
@@ -364,7 +412,10 @@ namespace DiskProbeV2 {
             string pattern = ToLongPath(cleanRoot).TrimEnd('\\') + "\\*";
             WIN32_FIND_DATAW fd;
             IntPtr h = FindFirstFileW(pattern, out fd);
-            if (h == INVALID_HANDLE_VALUE) return hits;
+            if (h == INVALID_HANDLE_VALUE) {
+                if (Marshal.GetLastWin32Error() == 5) deniedCount++;
+                return hits;
+            }
 
             List<string> topDirs = new List<string>();
             long localScanned = 0;
@@ -376,8 +427,8 @@ namespace DiskProbeV2 {
                     if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
                     string full = cleanRoot.TrimEnd('\\') + "\\" + name;
                     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                        if (name.Equals("$Recycle.Bin", StringComparison.OrdinalIgnoreCase) ||
-                            name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (skipWinSxS && (name.Equals("$Recycle.Bin", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase))) continue;
                         topDirs.Add(full);
                     } else {
                         if ((attrs & CLOUD_STUB_MASK) != 0) continue;
@@ -399,6 +450,7 @@ namespace DiskProbeV2 {
 
             long aggScanned = localScanned;
             int aggTimedOut = 0;
+            int aggDenied = 0;
             object hitLock = new object();
 
             if (topDirs.Count > 0) {
@@ -417,6 +469,7 @@ namespace DiskProbeV2 {
                     st.Push(topDirs[idx]);
                     List<ProbeFileItem> localHits = new List<ProbeFileItem>();
                     long threadScanned = 0;
+                    int threadDenied = 0;
                     int checks = 0;
                     while (st.Count > 0) {
                         checks++;
@@ -428,7 +481,10 @@ namespace DiskProbeV2 {
                         string pat = ToLongPath(curr).TrimEnd('\\') + "\\*";
                         WIN32_FIND_DATAW f2;
                         IntPtr h2 = FindFirstFileW(pat, out f2);
-                        if (h2 == INVALID_HANDLE_VALUE) continue;
+                        if (h2 == INVALID_HANDLE_VALUE) {
+                            if (Marshal.GetLastWin32Error() == 5) threadDenied++;
+                            continue;
+                        }
                         try {
                             do {
                                 string nm = f2.cFileName;
@@ -438,6 +494,7 @@ namespace DiskProbeV2 {
                                 string fl = curr.TrimEnd('\\') + "\\" + nm;
                                 if ((at & FILE_ATTRIBUTE_DIRECTORY) != 0) {
                                     if (nm.Equals(".git", StringComparison.OrdinalIgnoreCase)) continue;
+                                    if (skipWinSxS && fl.EndsWith("\\Windows\\WinSxS", StringComparison.OrdinalIgnoreCase)) continue;
                                     st.Push(fl);
                                 } else {
                                     if ((at & CLOUD_STUB_MASK) != 0) continue;
@@ -458,6 +515,7 @@ namespace DiskProbeV2 {
                         }
                     }
                     Interlocked.Add(ref aggScanned, threadScanned);
+                    Interlocked.Add(ref aggDenied, threadDenied);
                     if (localHits.Count > 0) {
                         lock (hitLock) {
                             if (hits.Count < maxResults) {
@@ -472,6 +530,7 @@ namespace DiskProbeV2 {
 
             scannedFiles = aggScanned;
             timedOut = (aggTimedOut != 0);
+            deniedCount = aggDenied;
             return hits;
         }
 
@@ -583,31 +642,43 @@ function Measure-DirFallback([string]$dirPath) {
     return @{ bytes = $bytes; files = $files; newest = $newest; timed_out = $timedOut }
 }
 
-function Measure-Dir([string]$dirPath) {
+function Measure-Dir([string]$dirPath, [bool]$skipWinSxS = $false) {
     if ([string]::IsNullOrEmpty($dirPath) -or -not (Test-Path -LiteralPath $dirPath)) {
-        return @{ bytes = [int64]0; files = [int64]0; newest = [datetime]::MinValue; timed_out = $false }
+        return @{ bytes = [int64]0; files = [int64]0; newest = [datetime]::MinValue; timed_out = $false; access_denied = $false }
     }
     if (Test-Path -LiteralPath $dirPath -PathType Leaf) {
         try {
             $fi = New-Object System.IO.FileInfo($dirPath)
-            if (Test-IsCloudPlaceholder $fi) { return @{ bytes = [int64]0; files = [int64]0; newest = $fi.LastWriteTime; timed_out = $false } }
+            if (Test-IsCloudPlaceholder $fi) { return @{ bytes = [int64]0; files = [int64]0; newest = $fi.LastWriteTime; timed_out = $false; access_denied = $false } }
             $script:TotalFilesScanned++
-            return @{ bytes = [int64]$fi.Length; files = [int64]1; newest = $fi.LastWriteTime; timed_out = $false }
+            return @{ bytes = [int64]$fi.Length; files = [int64]1; newest = $fi.LastWriteTime; timed_out = $false; access_denied = $false }
+        } catch [System.UnauthorizedAccessException] {
+            Record-PermissionDenied $dirPath
+            return @{ bytes = [int64]0; files = [int64]0; newest = [datetime]::MinValue; timed_out = $false; access_denied = $true }
         } catch {
-            return @{ bytes = [int64]0; files = [int64]0; newest = [datetime]::MinValue; timed_out = $false }
+            return @{ bytes = [int64]0; files = [int64]0; newest = [datetime]::MinValue; timed_out = $false; access_denied = $false }
         }
     }
     if ($script:UseFastEngine) {
         try {
             $remMs = Get-RemainingMs
-            $r = [DiskProbeV2.WinFastProbe]::MeasureDirectory($dirPath, $remMs)
+            $r = [DiskProbeV2.WinFastProbe]::MeasureDirectory($dirPath, $remMs, $skipWinSxS)
             $script:TotalFilesScanned += [int64]$r.TotalFiles
-            return @{ bytes = [int64]$r.TotalBytes; files = [int64]$r.TotalFiles; newest = $r.NewestWriteTime; timed_out = [bool]$r.TimedOut }
+            if ($r.PermissionDeniedCount -gt 0) {
+                $script:PermissionDeniedCount += [int]$r.PermissionDeniedCount
+                foreach ($ds in $r.DeniedSamples) {
+                    if ($script:PermissionDeniedSamples.Count -lt 10 -and $script:PermissionDeniedSet.Add($ds)) {
+                        $script:PermissionDeniedSamples.Add($ds)
+                    }
+                }
+            }
+            $rootDenied = ($r.TotalBytes -eq 0 -and $r.TotalFiles -eq 0 -and $r.PermissionDeniedCount -gt 0)
+            return @{ bytes = [int64]$r.TotalBytes; files = [int64]$r.TotalFiles; newest = $r.NewestWriteTime; timed_out = [bool]$r.TimedOut; access_denied = $rootDenied }
         } catch {}
     }
     $fb = Measure-DirFallback $dirPath
     $script:TotalFilesScanned += [int64]$fb.files
-    return $fb
+    return @{ bytes = $fb.bytes; files = $fb.files; newest = $fb.newest; timed_out = $fb.timed_out; access_denied = $false }
 }
 
 function Get-SampleEntries([string]$dirPath, [int]$maxCount = 6) {
@@ -698,7 +769,10 @@ function Write-JsonOutput($obj) {
             [void](New-Item -ItemType Directory -Path $parent -Force)
         }
         [System.IO.File]::WriteAllText($fullOut, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
-        Write-Output $fullOut
+        $byteLen = [System.Text.Encoding]::UTF8.GetByteCount($jsonText)
+        $el = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
+        Write-Output ("已保存: {0} ({1} B) | 命令: {2} | 耗时: {3}s | 权限受限跳过: {4}" -f $fullOut, $byteLen, $Command, $el, $script:PermissionDeniedCount)
+        if ($PrintJson.IsPresent) { Write-Output $jsonText }
     } else {
         Write-Output $jsonText
     }
@@ -823,11 +897,19 @@ if ($Command -eq "inspect") {
                     }
                 } catch {}
             }
+            $isSysRoot = Test-IsSystemRootTarget $rootP
+            $skippedSysDirs = New-Object 'System.Collections.Generic.List[string]'
             foreach ($d in $di.EnumerateDirectories()) {
                 if (-not (Test-TimeLeft)) { $timedOutAny = $true; break }
                 try {
                     if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-                    $m = Measure-Dir $d.FullName
+                    if ($isSysRoot -and ($d.Name -in @('$Recycle.Bin', 'System Volume Information'))) {
+                        $skippedSysDirs.Add($d.FullName)
+                        continue
+                    }
+                    $skipSxs = ($isSysRoot -and $d.Name.Equals("Windows", [System.StringComparison]::OrdinalIgnoreCase))
+                    if ($skipSxs) { $skippedSysDirs.Add((Join-Path $d.FullName "WinSxS")) }
+                    $m = Measure-Dir $d.FullName $skipSxs
                     $totalB += $m.bytes
                     $totalF += $m.files
                     if ($m.timed_out) { $timedOutAny = $true }
@@ -848,9 +930,9 @@ if ($Command -eq "inspect") {
                         }
                         $entries.Add($itemObj)
                     }
-                } catch {}
+                } catch [System.UnauthorizedAccessException] { Record-PermissionDenied $d.FullName } catch {}
             }
-        } catch {}
+        } catch [System.UnauthorizedAccessException] { Record-PermissionDenied $rootP } catch {}
 
         $topEntries = New-Object 'System.Collections.Generic.List[object]'
         foreach ($e in ($entries | Sort-Object -Property bytes -Descending | Select-Object -First $Top)) {
@@ -884,14 +966,15 @@ if ($Command -eq "inspect") {
         }
 
         return [ordered]@{
-            path        = $rootP
-            exists      = $true
-            is_dir      = $true
-            total_bytes = $totalB
-            size_human  = (Fmt-Size $totalB)
-            file_count  = $totalF
-            timed_out   = $timedOutAny
-            entries     = $topEntries.ToArray()
+            path                = $rootP
+            exists              = $true
+            is_dir              = $true
+            total_bytes         = $totalB
+            size_human          = (Fmt-Size $totalB)
+            file_count          = $totalF
+            timed_out           = $timedOutAny
+            skipped_system_dirs = $skippedSysDirs.ToArray()
+            entries             = $topEntries.ToArray()
         }
     }
 
@@ -900,10 +983,12 @@ if ($Command -eq "inspect") {
         $results.Add((Inspect-SingleDir $tp $Depth))
     }
     $out = [ordered]@{
-        os              = "Windows"
-        unit_base       = $UnitBase
-        elapsed_seconds = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
-        results         = $results.ToArray()
+        os                        = "Windows"
+        unit_base                 = $UnitBase
+        elapsed_seconds           = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
+        permission_denied_count   = $script:PermissionDeniedCount
+        permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
+        results                   = $results.ToArray()
     }
     Write-JsonOutput $out
     exit 0
@@ -966,7 +1051,21 @@ if ($Command -eq "caches") {
 
     foreach ($cs in $cacheSpecs) {
         if ([string]::IsNullOrEmpty($cs.path) -or -not (Test-Path -LiteralPath $cs.path)) { continue }
-        $m = Measure-Dir $cs.path
+        $m = Measure-Dir $cs.path $false
+        if ($m.access_denied) {
+            $cachesOut.Add([ordered]@{
+                name              = $cs.name
+                category_hint     = $cs.category_hint
+                path              = $cs.path
+                drive             = (Get-DriveMount $cs.path)
+                bytes             = [int64]0
+                size_human        = "0 B"
+                file_count        = [int64]0
+                permission_denied = $true
+                note              = "无权读取该系统/受保护目录（如需统计请以管理员权限运行）"
+            })
+            continue
+        }
         if ($m.bytes -lt $MinBytes) { continue }
         $wt = if ($m.newest -gt [datetime]::MinValue) { $m.newest } else { (Get-Date) }
         $age = [math]::Max(0, [int](((Get-Date) - $wt).TotalDays))
@@ -1087,12 +1186,14 @@ if ($Command -eq "caches") {
         if ($null -ne $c) { $sortedCaches.Add($c) }
     }
     $out = [ordered]@{
-        os              = "Windows"
-        unit_base       = $UnitBase
-        elapsed_seconds = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
-        caches          = $sortedCaches.ToArray()
-        hidden_space    = $hiddenOut.ToArray()
-        chat_breakdown  = $chatBreakdownOut.ToArray()
+        os                        = "Windows"
+        unit_base                 = $UnitBase
+        elapsed_seconds           = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
+        permission_denied_count   = $script:PermissionDeniedCount
+        permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
+        caches                    = $sortedCaches.ToArray()
+        hidden_space              = $hiddenOut.ToArray()
+        chat_breakdown            = $chatBreakdownOut.ToArray()
     }
     Write-JsonOutput $out
     exit 0
@@ -1167,11 +1268,13 @@ if ($Command -eq "apps") {
         if ($null -ne $ad) { $topAppDirs.Add($ad) }
     }
     $out = [ordered]@{
-        os              = "Windows"
-        unit_base       = $UnitBase
-        elapsed_seconds = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
-        installed_apps  = $installedList.ToArray()
-        app_data_dirs   = $topAppDirs.ToArray()
+        os                        = "Windows"
+        unit_base                 = $UnitBase
+        elapsed_seconds           = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
+        permission_denied_count   = $script:PermissionDeniedCount
+        permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
+        installed_apps            = $installedList.ToArray()
+        app_data_dirs             = $topAppDirs.ToArray()
     }
     Write-JsonOutput $out
     exit 0
@@ -1186,13 +1289,22 @@ if ($Command -eq "large-files") {
     $allHits = New-Object 'System.Collections.Generic.List[object]'
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
+    $skippedSysAll = New-Object 'System.Collections.Generic.List[string]'
     foreach ($tp in $targetPaths) {
         if (-not (Test-Path -LiteralPath $tp)) { continue }
+        $isSysRoot = Test-IsSystemRootTarget $tp
+        if ($isSysRoot) {
+            $skippedSysAll.Add((Join-Path $SysDrive "Windows\WinSxS"))
+            $skippedSysAll.Add((Join-Path $SysDrive "System Volume Information"))
+            $skippedSysAll.Add((Join-Path $SysDrive '$Recycle.Bin'))
+        }
         if ($script:UseFastEngine) {
             [int64]$sc = 0
             [bool]$to = $false
-            $hits = [DiskProbeV2.WinFastProbe]::CollectFilesBySize($tp, $MinBytes, 10000, (Get-RemainingMs), [ref]$sc, [ref]$to)
+            [int]$dc = 0
+            $hits = [DiskProbeV2.WinFastProbe]::CollectFilesBySize($tp, $MinBytes, 10000, (Get-RemainingMs), $isSysRoot, [ref]$sc, [ref]$to, [ref]$dc)
             $script:TotalFilesScanned += $sc
+            $script:PermissionDeniedCount += $dc
             foreach ($h in $hits) {
                 $np = Get-NormPath $h.Path
                 if (-not $seen.Add($np)) { continue }
@@ -1257,11 +1369,14 @@ if ($Command -eq "large-files") {
         if ($null -ne $f) { $topFiles.Add($f) }
     }
     $out = [ordered]@{
-        os              = "Windows"
-        unit_base       = $UnitBase
-        elapsed_seconds = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
-        files_scanned   = $script:TotalFilesScanned
-        files           = $topFiles.ToArray()
+        os                        = "Windows"
+        unit_base                 = $UnitBase
+        elapsed_seconds           = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
+        files_scanned             = $script:TotalFilesScanned
+        permission_denied_count   = $script:PermissionDeniedCount
+        permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
+        skipped_system_dirs       = $skippedSysAll.ToArray()
+        files                     = $topFiles.ToArray()
     }
     Write-JsonOutput $out
     exit 0
@@ -1276,13 +1391,22 @@ if ($Command -eq "dups") {
     $sizeBuckets = New-Object 'System.Collections.Generic.Dictionary[int64, object]'
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
+    $skippedSysDups = New-Object 'System.Collections.Generic.List[string]'
     foreach ($tp in $targetPaths) {
         if (-not (Test-Path -LiteralPath $tp)) { continue }
+        $isSysRoot = Test-IsSystemRootTarget $tp
+        if ($isSysRoot) {
+            $skippedSysDups.Add((Join-Path $SysDrive "Windows\WinSxS"))
+            $skippedSysDups.Add((Join-Path $SysDrive "System Volume Information"))
+            $skippedSysDups.Add((Join-Path $SysDrive '$Recycle.Bin'))
+        }
         if ($script:UseFastEngine) {
             [int64]$sc = 0
             [bool]$to = $false
-            $hits = [DiskProbeV2.WinFastProbe]::CollectFilesBySize($tp, $MinBytes, 30000, (Get-RemainingMs), [ref]$sc, [ref]$to)
+            [int]$dc = 0
+            $hits = [DiskProbeV2.WinFastProbe]::CollectFilesBySize($tp, $MinBytes, 30000, (Get-RemainingMs), $isSysRoot, [ref]$sc, [ref]$to, [ref]$dc)
             $script:TotalFilesScanned += $sc
+            $script:PermissionDeniedCount += $dc
             foreach ($h in $hits) {
                 $np = Get-NormPath $h.Path
                 if (-not $seen.Add($np)) { continue }
@@ -1403,11 +1527,14 @@ if ($Command -eq "dups") {
         })
     }
     $out = [ordered]@{
-        os              = "Windows"
-        unit_base       = $UnitBase
-        elapsed_seconds = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
-        files_scanned   = $script:TotalFilesScanned
-        groups          = $groupsOut.ToArray()
+        os                        = "Windows"
+        unit_base                 = $UnitBase
+        elapsed_seconds           = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
+        files_scanned             = $script:TotalFilesScanned
+        permission_denied_count   = $script:PermissionDeniedCount
+        permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
+        skipped_system_dirs       = $skippedSysDups.ToArray()
+        groups                    = $groupsOut.ToArray()
     }
     Write-JsonOutput $out
     exit 0

@@ -24,7 +24,7 @@ description: 全盘硬盘空间体检、深度排查与安全清理顾问（支�
 
 ### 探针：`scripts/disk_probe.py`（备用 `scripts/disk_probe_win.ps1 -Command <子命令>`）
 
-输出纯客观 JSON（可加 `--out` / `-OutFile` 落盘，默认无超时）：
+输出纯客观 JSON（默认无超时；加 `--out` / `-OutFile` 落盘后仅在 stdout 打印简短摘要以省上下文）：
 
 - `drives`：全盘容量、已用/剩余、文件系统与卷标。
 - `inspect <path...> [--depth 1|2] [--top 30] [--min-mb 5]`：核心下钻探针（真实物理体积、闲置天数、内部样例文件，自动跳过云盘占位符与符号链接循环）。
@@ -41,13 +41,15 @@ python3 scripts/render_dashboard.py --input /tmp/report.json --drives-json /tmp/
 ```
 
 极简 `report.json`（`orphans`/`duplicates`/`plan` 按需填写）：
+- `risk` 合法值固定为 `safe | caution | protected`（不可删核心资产请用 `protected`）；
+- `category` 常用值：`cache | dev | downloads | media | chat | apps | docs | trash | other`；建议给每个条目填简短 `id` 以便后续对接 `safe_clean --ids`。
 
 ```json
 {
   "tier": 2,
   "verdict": { "headline": "核心结论", "bullets": ["亮点1", "亮点2"] },
   "items": [
-    { "name": "D 盘录像", "path": "D:\\Videos", "bytes": 548066000000, "risk": "caution", "category": "media", "reason": "说明", "action_tip": "建议", "idle_days": 45 }
+    { "id": "d_videos", "name": "D 盘录像", "path": "D:\\Videos", "bytes": 548066000000, "risk": "caution", "category": "media", "reason": "说明", "action_tip": "建议", "idle_days": 45 }
   ],
   "orphans": [{ "app_name": "某软件", "path": "...", "bytes": 123456, "idle_days": 300, "reason": "..." }],
   "duplicates": [{ "name": "demo.mp4", "size_bytes": 100, "waste_bytes": 100, "same_mtime": false, "files": [{ "path": "...", "mtime_iso": "..." }] }],
@@ -57,10 +59,11 @@ python3 scripts/render_dashboard.py --input /tmp/report.json --drives-json /tmp/
 
 ### 安全清理：`scripts/safe_clean.py`（备用 `scripts/safe_clean_win.ps1`）
 
-- **先预演，确认后加 `--yes` / `-Yes`**（默认 `--mode trash` 进废纸篓/回收站可撤回）：支持 `--paths`、`--targets-json` + `--ids` / `--all-safe`（PS 对应 `-Paths`、`-TargetsJson`、`-Ids`、`-AllSafe`）。
+- **先预演，确认后加 `--yes` / `-Yes`**（默认 `--mode trash` 进废纸篓/回收站可撤回）：支持 `--paths`、`--targets-json` + `--ids` / `--all-safe`，加 `--json-out` / `-JsonOut` 同样将完整回执落盘并仅输出简短摘要（PS 对应 `-Paths`、`-TargetsJson`、`-Ids`、`-AllSafe`）。
 - **拦截须二次确认**：遇 `blocked_recycle_overflow`（超回收站上限会永久删除）或受保护用户备份目录拦截，讲清后果并获二次确认后，才分别加 `--allow-overflow-permanent` / `-AllowOverflowPermanent` 或 `--allow-protected-user-dir` / `-AllowProtectedUserDir`（系统/个人核心与微信QQ 根目录永不解锁）。
 - **如实回执**：分开汇报 `trashed_bytes` 与 `permanently_deleted_bytes`，并列出失败待重试清单（`retry_list`）及原因。
 
 ## 4. 实操提醒
 
 - 探针默认无超时，多块 TB 级大盘深扫请走后台执行或分盘探查，避免宿主单条命令超时强杀；汇报时尽量去重叠算净账，给具体路径与人话解释即可。
+- macOS 探查 `/` 会自动跳过 `/System` 与 `/Volumes`（也可直接 `inspect ~ /Applications /Library /opt`）；若任意探针返回 `permission_denied_count > 0`（如 macOS 隐私权限拦截废纸篓或微信容器），请如实向用户说明该盲区。

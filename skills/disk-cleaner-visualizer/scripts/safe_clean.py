@@ -241,10 +241,6 @@ def _build_protected_sets() -> Tuple[Set[str], List[str], Set[str]]:
             os.path.join(sys_drive, "Windows"),
             os.path.join(sys_drive, "Program Files"),
             os.path.join(sys_drive, "Program Files (x86)"),
-            os.path.join(home, "Documents"),
-            os.path.join(home, "Pictures"),
-            os.path.join(home, "Videos"),
-            os.path.join(home, "Music"),
             os.path.join(home, "Documents", "WeChat Files"),
             os.path.join(home, "Documents", "xwechat_files"),
             os.path.join(home, "Documents", "Tencent Files"),
@@ -312,11 +308,7 @@ def _build_protected_sets() -> Tuple[Set[str], List[str], Set[str]]:
             "/sbin",
             "/etc",
             "/dev",
-            os.path.join(home, "Documents"),
-            os.path.join(home, "Pictures"),
-            os.path.join(home, "Movies"),
-            os.path.join(home, "Music"),
-            os.path.join(home, "Videos"),
+            "/private/var/db",
             os.path.join(home, "Library", "Mail"),
             os.path.join(home, "Library", "Messages"),
             os.path.join(home, "Library", "Keychains"),
@@ -338,6 +330,68 @@ def _build_protected_sets() -> Tuple[Set[str], List[str], Set[str]]:
 
 
 EXACT_BLOCKED, PREFIX_BLOCKED, ALLOWED_SUBCACHES = _build_protected_sets()
+
+# 个人用户目录根（根本身永不可删；一级子目录默认受保护需 --allow-protected-user-dir；
+# 具体单文件、macOS 完整包、或深度 >= 2 的子目录如 ~/Documents/proj/target 允许移入废纸篓）
+def _build_personal_guarded_roots() -> List[str]:
+    home = str(Path.home())
+    names = ("Documents", "Desktop", "Pictures", "Movies", "Videos", "Music")
+    roots: List[str] = []
+    for n in names:
+        p = os.path.join(home, n)
+        for c in {norm_abs(p), norm_path(p)}:
+            if c and c not in roots:
+                roots.append(c)
+    return roots
+
+
+PERSONAL_DEPTH1_GUARDED_ROOTS = _build_personal_guarded_roots()
+
+# macOS 原子包扩展名：始终整体移入废纸篓，绝不掏空内部留空壳
+MACOS_ATOMIC_BUNDLE_EXTS = (
+    ".app", ".pkg", ".bundle", ".framework", ".xcarchive",
+    ".xcodeproj", ".photoslibrary", ".kext", ".plugin",
+)
+
+
+def is_macos_atomic_bundle(path: str) -> bool:
+    if not IS_MACOS or not path:
+        return False
+    base = os.path.basename(path.rstrip("/")).lower()
+    return base.endswith(MACOS_ATOMIC_BUNDLE_EXTS)
+
+
+def _build_container_clear_roots() -> Set[str]:
+    """仅这些已知顶层容器目录默认清空内部子项并保留外层空壳目录。"""
+    home = str(Path.home())
+    roots: Set[str] = set()
+    cands: List[str] = []
+    if IS_MACOS:
+        cands = [
+            os.path.join(home, "Library", "Caches"),
+            os.path.join(home, "Library", "Logs"),
+            "/Library/Caches",
+            os.path.join(home, ".cache"),
+            os.path.join(home, "Library", "Developer", "Xcode", "DerivedData"),
+        ]
+    elif IS_WINDOWS:
+        sys_d = (os.environ.get("SystemDrive", "C:").rstrip("\\/:").upper() or "C") + ":\\"
+        local_app = os.environ.get("LOCALAPPDATA", os.path.join(home, "AppData", "Local"))
+        temp_dir = os.environ.get("TEMP", os.path.join(local_app, "Temp"))
+        cands = [
+            temp_dir,
+            os.path.join(sys_d, "Windows", "Temp"),
+            os.path.join(sys_d, "Windows", "SoftwareDistribution", "Download"),
+        ]
+    else:
+        cands = [os.path.join(home, ".cache")]
+    for p in cands:
+        roots.add(norm_abs(p))
+        roots.add(norm_path(p))
+    return roots
+
+
+CONTAINER_CLEAR_ROOTS = _build_container_clear_roots()
 
 
 def is_trash_path(path: str, item_id: str = "", item_kind: str = "") -> bool:
@@ -362,17 +416,25 @@ def is_trash_path(path: str, item_id: str = "", item_kind: str = "") -> bool:
     return False
 
 
-def is_content_clear_dir(path: str, item_id: str = "", item_kind: str = "") -> bool:
-    """判断是否为只清空内部子项、保留外层目录本身的缓存/日志/临时目录。"""
-    if item_id in CONTENT_CLEAR_IDS:
-        return True
-    if item_kind == "cache" and os.path.isdir(path):
+def is_content_clear_dir(
+    path: str,
+    item_id: str = "",
+    clean_contents_only: bool = False,
+) -> bool:
+    """
+    统一判断是否为“清空内部子项、保留外层目录”模式（与是否用 --all-safe / --ids / --paths 无关！）：
+    - macOS 原子包（.app/.pkg 等）永远返回 False（整体移入废纸篓）。
+    - 仅对已知顶层容器目录（如 ~/Library/Caches, %TEMP%）或显式标记 clean_contents_only=True 时返回 True。
+    """
+    if is_macos_atomic_bundle(path) or not os.path.isdir(path):
+        return False
+    if clean_contents_only:
         return True
     na = norm_abs(path)
-    if na in ALLOWED_SUBCACHES:
+    np = norm_path(path)
+    if na in CONTAINER_CLEAR_ROOTS or np in CONTAINER_CLEAR_ROOTS:
         return True
-    base = os.path.basename(na.rstrip("\\/")).lower()
-    if base in ("caches", "cache", "logs", "temp", "tmp", "npm-cache", "deriveddata") and os.path.isdir(path):
+    if na in ALLOWED_SUBCACHES or np in ALLOWED_SUBCACHES:
         return True
     return False
 
@@ -438,11 +500,28 @@ def check_protected_guardrail(
             return f"严禁整目录删除「{raw}」根文件夹（如需清理其中特定旧文件，请通过 --paths 指定具体文件路径）。"
         return f"命中系统/个人核心保护护栏，严禁删除：{raw}"
 
-    # 4. 硬编码系统/个人核心前缀保护（拦截根目录及任意子目录绕过，放行极少数合法系统缓存，永不可解锁）
+    # 4. 硬编码系统/聊天核心前缀保护（拦截根目录及任意子目录绕过，放行极少数合法系统缓存，永不可解锁）
     if na not in ALLOWED_SUBCACHES and np not in ALLOWED_SUBCACHES:
         for pref in PREFIX_BLOCKED:
             if _is_same_or_descendant(na, pref) or _is_same_or_descendant(np, pref):
-                return f"命中系统/个人核心目录保护红线（{pref}），严禁删除其本身或任意子目录：{raw}"
+                return f"命中系统/聊天核心目录保护红线（{pref}），严禁删除其本身或任意子目录：{raw}"
+
+    # 4b. 个人目录（Documents/Desktop/Pictures/Movies/Music）一级直属子目录保护：
+    # - 根本身已在步骤 3 永不可解锁拦截；
+    # - 具体单文件、macOS 原子包（.app 等）、或深度 >= 2 的深层子目录（如 ~/Documents/proj/target）放行；
+    # - 深度 == 1 的顶层子目录（如 ~/Documents/整个项目夹）默认拦截，仅显式传 --allow-protected-user-dir 解锁。
+    if not allow_protected_user_dir and not is_macos_atomic_bundle(raw) and (not os.path.exists(raw) or os.path.isdir(raw)):
+        for proot in PERSONAL_DEPTH1_GUARDED_ROOTS:
+            for cand in (na, np):
+                pr_clean = proot.rstrip("\\/")
+                if cand.startswith(pr_clean + os.sep) or cand.startswith(pr_clean + "/") or cand.startswith(pr_clean + "\\"):
+                    rel = cand[len(pr_clean) + 1:].strip("\\/")
+                    rel_parts = [seg for seg in rel.replace("\\", "/").split("/") if seg]
+                    if len(rel_parts) == 1:
+                        return (
+                            f"该路径是个人核心目录（{proot}）下的一级项目/文件夹，默认受保护以防误删整夹；"
+                            f"如需清理请显式传入 --allow-protected-user-dir，或精确指定其内部深层子目录/单文件。"
+                        )
 
     # 5. 扫描报告中标记为 risk=="protected" 的用户目录及其全部子目录
     hit_scan_protected = False
@@ -837,7 +916,8 @@ def main() -> int:
     parser.add_argument("--yes", action="store_true", help="显式确认执行清理（不传 --yes 时默认强制进入预演模式）")
     parser.add_argument("--allow-overflow-permanent", action="store_true", help="Windows 专用：当目标超出该盘回收站上限时，显式确认允许永久删除（否则默认拦截）")
     parser.add_argument("--allow-protected-user-dir", action="store_true", help="仅解锁扫描报告中标记为 protected 的用户备份目录（绝不解锁系统/个人核心/聊天软件硬红线）")
-    parser.add_argument("--json-out", default="", help="可选：将执行结果 JSON 保存到文件")
+    parser.add_argument("--json-out", default="", help="可选：将执行结果 JSON 保存到文件（默认静默，仅在 stdout 输出精简摘要）")
+    parser.add_argument("--print", dest="print_json", action="store_true", help="配合 --json-out 使用时同时在 stdout 输出完整 JSON")
     args = parser.parse_args()
 
     # 未显式传 --yes，或显式传了 --dry-run，均强制为只读预演模式！
@@ -922,7 +1002,7 @@ def main() -> int:
     seen_task_paths: Set[str] = set()
     missing_ids: List[str] = []
 
-    def _enqueue(item_id: str, name: str, path: str, kind: str, est_bytes: int) -> None:
+    def _enqueue(item_id: str, name: str, path: str, kind: str, est_bytes: int, clean_contents_only: bool = False) -> None:
         na = norm_abs(path) if path else ""
         if na and na in seen_task_paths:
             return
@@ -934,6 +1014,7 @@ def main() -> int:
             "path": path,
             "kind": kind,
             "estimated_bytes": est_bytes,
+            "clean_contents_only": bool(clean_contents_only),
         })
 
     # 若传入的是扁平路径数组且未显式限定 --all-safe / --ids，直接将数组内项入队（同样逐一经受硬护栏检查）
@@ -962,6 +1043,7 @@ def main() -> int:
                 str(row.get("path", "")),
                 str(row.get("kind", "cache")),
                 int(row.get("bytes", 0) or 0),
+                clean_contents_only=bool(row.get("clean_contents_only", False)),
             )
 
     if args.ids:
@@ -1009,7 +1091,8 @@ def main() -> int:
                     str(row.get("name", row.get("path", ""))),
                     str(row.get("path", "")),
                     str(row.get("kind", "caution_dir")),
-                    int(row.get("bytes", 0)),
+                    int(row.get("bytes", 0) or 0),
+                    clean_contents_only=bool(row.get("clean_contents_only", False)),
                 )
             elif rid in orphan_by_id:
                 o = orphan_by_id[rid]
@@ -1087,9 +1170,13 @@ def main() -> int:
             })
             continue
 
-        # 3. 确定执行动作类型（清空废纸篓 / 清空缓存目录内部 / 整体移入废纸篓或删除）
+        # 3. 确定执行动作类型（清空废纸篓 / 清空顶层容器内部 / 整体移入废纸篓或删除）
         is_trash = is_trash_path(tpath, item_id=tid, item_kind=tkind)
-        clear_contents = (not is_trash) and is_content_clear_dir(tpath, item_id=tid, item_kind=tkind)
+        clear_contents = (not is_trash) and is_content_clear_dir(
+            tpath,
+            item_id=tid,
+            clean_contents_only=bool(task.get("clean_contents_only", False)),
+        )
         # 预演时优先复用扫描报告字节数实现毫秒级返回；自定义路径或无预估时再实时统计（且已在护栏放行后）
         if dry_run and task["estimated_bytes"] > 0:
             real_bytes = task["estimated_bytes"]
@@ -1338,6 +1425,14 @@ def main() -> int:
         jo = Path(args.json_out).expanduser().resolve()
         jo.parent.mkdir(parents=True, exist_ok=True)
         jo.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not args.print_json:
+            mode_tag = "预演 Dry-Run" if dry_run else ("移入废纸篓/回收站" if args.mode == "trash" else "永久删除")
+            print(f"[safe_clean] {mode_tag} | 已写入: {jo} ({jo.stat().st_size:,} B)")
+            print(
+                f"  处理: {result['freed_human']}（废纸篓/回收站 {result['trashed_human']} · 永久删 {result['permanently_deleted_human']}）"
+                f" | 成功 {result['cleaned_count']} · 跳过 {result['skipped_count']} · 拦截 {result['blocked_count']} · 待重试 {len(retry_list)}"
+            )
+            return 0
 
     # 输出清晰的大白话中文摘要 + 结构化 JSON
     if dry_run:

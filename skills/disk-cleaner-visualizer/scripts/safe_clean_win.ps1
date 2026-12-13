@@ -25,7 +25,8 @@ param(
     [switch]$AllowProtectedUserDir,
     [switch]$DryRun,
     [switch]$Yes,
-    [string]$JsonOut = ""
+    [string]$JsonOut = "",
+    [switch]$PrintJson
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -283,15 +284,13 @@ foreach ($wc in @(
     if (-not [string]::IsNullOrEmpty($np)) { [void]$AllowedWindowsCaches.Add($np) }
 }
 
-# 禁止整目录或内部任意子目录直接删除的绝对禁区前缀（封堵子目录绕过）
+# 禁止整目录或内部任意子目录直接删除的绝对禁区前缀（仅限系统核心与聊天数据库，绝不解锁）
 $ForbiddenSubtreeRoots = @(
     @{ path = (Get-NormPath (Join-Path $SysDrive "Program Files")); msg = "系统软件安装目录 (Program Files) 及其子目录严禁直接删除，请通过「设置 -> 应用」卸载。" },
     @{ path = (Get-NormPath (Join-Path $SysDrive "Program Files (x86)")); msg = "32位软件安装目录 (Program Files x86) 及其子目录严禁直接删除，请通过「设置 -> 应用」卸载。" },
     @{ path = (Get-NormPath (Join-Path $SysDrive "Recovery")); msg = "Windows 系统恢复分区目录严禁删除。" },
     @{ path = (Get-NormPath (Join-Path $SysDrive "Boot")); msg = "Windows 系统引导目录严禁删除。" },
     @{ path = (Get-NormPath (Join-Path $SysDrive "EFI")); msg = "系统 EFI 引导目录严禁删除。" },
-    @{ path = (Get-NormPath (Join-Path $HomeDir "Documents")); msg = "个人文档目录 (Documents) 及其子目录受硬编码保护，严禁直接删除！" },
-    @{ path = (Get-NormPath (Join-Path $HomeDir "Pictures")); msg = "个人图片目录 (Pictures) 及其子目录受硬编码保护，严禁直接删除！" },
     @{ path = (Get-NormPath (Join-Path $HomeDir "Documents\WeChat Files")); msg = "微信数据根目录受保护，严禁直接删除文件夹！请打开微信 -> 设置 -> 存储空间管理清理。" },
     @{ path = (Get-NormPath (Join-Path $HomeDir "Documents\xwechat_files")); msg = "新版微信 4.0 数据根目录受保护，严禁直接删除！请在微信设置 -> 存储空间中清理。" },
     @{ path = (Get-NormPath (Join-Path $HomeDir "Documents\Tencent Files")); msg = "QQ 数据根目录受保护，严禁直接删除！请打开 QQ -> 设置 -> 存储管理清理。" },
@@ -299,6 +298,15 @@ $ForbiddenSubtreeRoots = @(
     @{ path = (Get-NormPath (Join-Path $RoamingApp "DingTalk")); msg = "钉钉配置目录受保护，请在钉钉软件内清理缓存。" },
     @{ path = (Get-NormPath (Join-Path $LocalApp "Feishu")); msg = "飞书客户端数据目录受保护，请在飞书「设置 -> 通用 -> 清除缓存」中安全清理。" },
     @{ path = (Get-NormPath (Join-Path $LocalApp "Lark")); msg = "Lark/飞书客户端数据目录受保护，请在客户端设置中清理缓存。" }
+)
+
+# 个人核心目录根保护（根目录本身绝不解锁；内部单文件或 depth>=2 深层子目录允许进回收站；depth==1 一级子目录需 -AllowProtectedUserDir）
+$PersonalDepthProtectedRoots = @(
+    (Get-NormPath (Join-Path $HomeDir "Documents")),
+    (Get-NormPath (Join-Path $HomeDir "Desktop")),
+    (Get-NormPath (Join-Path $HomeDir "Pictures")),
+    (Get-NormPath (Join-Path $HomeDir "Videos")),
+    (Get-NormPath (Join-Path $HomeDir "Music"))
 )
 
 $WinDirNorm = Get-NormPath (Join-Path $SysDrive "Windows")
@@ -400,6 +408,26 @@ function Test-ProtectedGuardrail([string]$rawPath, [string]$scanRisk = "") {
         $firstSeg = ($rel -split '\\')[0].ToLower()
         if ($firstSeg -in @("microsoft", "windows", "package cache", "usoprivate", "usoshared", "intel", "amd", "nvidia", "nvidia corporation")) {
             return @{ blocked = $true; reason = "ProgramData 下的系统/硬件核心目录受保护，严禁删除。"; unlocked_user_protected = $false }
+        }
+    }
+
+    # --- 个人核心目录下的 depth == 1 一级子目录保护（单文件与 depth>=2 深层子目录允许移入回收站） ---
+    foreach ($pRoot in $PersonalDepthProtectedRoots) {
+        if ([string]::IsNullOrEmpty($pRoot)) { continue }
+        if ($np.StartsWith(($pRoot + "\"), [System.StringComparison]::OrdinalIgnoreCase)) {
+            $relSub = $np.Substring($pRoot.Length + 1).Trim('\')
+            $relDepth = ($relSub -split '\\').Count
+            $isSubDir = Test-Path -LiteralPath $rawPath -PathType Container
+            if ($isSubDir -and $relDepth -eq 1) {
+                if ($AllowProtectedUserDir.IsPresent) {
+                    return @{ blocked = $false; reason = ""; unlocked_user_protected = $true }
+                }
+                return @{
+                    blocked = $true
+                    reason = ("该路径是个人核心目录 ({0}) 下的一级子目录，默认拦截以防误删整个项目/相册夹；如确认要清理，请二次确认后显式加 -AllowProtectedUserDir（单文件或更深层子目录可直接清理）。" -f $pRoot)
+                    unlocked_user_protected = $false
+                }
+            }
         }
     }
 
@@ -536,24 +564,25 @@ $Candidates = New-Object 'System.Collections.Generic.List[object]'
 $SeenTargets = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $SkippedList = New-Object 'System.Collections.Generic.List[object]'
 
-function Add-Candidate([string]$id, [string]$name, [string]$path, [string]$risk, [string]$kind) {
+function Add-Candidate([string]$id, [string]$name, [string]$path, [string]$risk, [string]$kind, [bool]$cleanContentsOnly = $false) {
     $np = Get-NormPath $path
     if ([string]::IsNullOrEmpty($np)) { return }
     if (-not $SeenTargets.Add($np)) { return }
     $Candidates.Add([ordered]@{
-        id   = $id
-        name = if (-not [string]::IsNullOrWhiteSpace($name)) { $name } else { $path }
-        path = $path
-        norm = $np
-        risk = $risk
-        kind = $kind
+        id                  = $id
+        name                = if (-not [string]::IsNullOrWhiteSpace($name)) { $name } else { $path }
+        path                = $path
+        norm                = $np
+        risk                = $risk
+        kind                = $kind
+        clean_contents_only = $cleanContentsOnly
     })
 }
 
 # 若传入了扁平路径列表 JSON（且未指定 -Ids / -AllSafe），直接加入候选队列（仍受全套安全围栏保护）
 if ($FlatTargetEntries.Count -gt 0 -and (-not $AllSafe.IsPresent) -and [string]::IsNullOrWhiteSpace($Ids)) {
     foreach ($fe in $FlatTargetEntries) {
-        Add-Candidate $fe.id $fe.name $fe.path $fe.risk $fe.kind
+        Add-Candidate $fe.id $fe.name $fe.path $fe.risk $fe.kind $false
     }
 }
 
@@ -566,7 +595,8 @@ if ($AllSafe.IsPresent) {
         $rid = if ($row.PSObject.Properties["id"]) { [string]$row.id } else { "" }
         $rname = if ($row.PSObject.Properties["name"]) { [string]$row.name } else { [string]$row.path }
         $rkind = if ($row.PSObject.Properties["kind"]) { [string]$row.kind } else { "" }
-        Add-Candidate $rid $rname ([string]$row.path) "safe" $rkind
+        $cco = ($row.PSObject.Properties["clean_contents_only"] -and [bool]$row.clean_contents_only)
+        Add-Candidate $rid $rname ([string]$row.path) "safe" $rkind $cco
     }
 }
 
@@ -699,7 +729,8 @@ if (-not [string]::IsNullOrWhiteSpace($Ids)) {
         $rname = if ($row.PSObject.Properties["name"] -and -not [string]::IsNullOrWhiteSpace($row.name)) { [string]$row.name } elseif ($row.PSObject.Properties["app_name"]) { [string]$row.app_name } else { [string]$row.path }
         $rrisk = if ($row.PSObject.Properties["risk"]) { ([string]$row.risk).ToLower() } else { "caution" }
         $rkind = if ($row.PSObject.Properties["kind"]) { ([string]$row.kind).ToLower() } else { "orphan" }
-        Add-Candidate $tid $rname ([string]$row.path) $rrisk $rkind
+        $rcco = ($row.PSObject.Properties["clean_contents_only"] -and [bool]$row.clean_contents_only)
+        Add-Candidate $tid $rname ([string]$row.path) $rrisk $rkind $rcco
     }
 }
 
@@ -877,7 +908,8 @@ foreach ($cand in $Candidates) {
     }
 
     $isRecycle = ($cand.id -like "win_recycle*") -or (Test-IsRecycleBinPath $np)
-    $isClearContents = (-not $isRecycle) -and (($cand.kind -eq "cache") -or $ClearContentsOnlyPaths.Contains($np))
+    # 统一 -AllSafe / -Ids / -Paths 语义：仅已知顶层容器根或显式 clean_contents_only=true 时清空内容，其余目录整体进回收站
+    $isClearContents = (-not $isRecycle) -and ($cand.clean_contents_only -or $ClearContentsOnlyPaths.Contains($np))
     $isLeaf = Test-Path -LiteralPath $p -PathType Leaf
     if ($isLeaf) { $isClearContents = $false }
 
@@ -1225,5 +1257,9 @@ foreach ($ud in $UpdatedDisks) {
     Write-Output ("磁盘最新状态 {0}：剩余 {1} / 总计 {2}（已用 {3}%）" -f $ud.mount, (Fmt-Size $ud.free_bytes), (Fmt-Size $ud.total_bytes), $ud.used_percent)
 }
 
-Write-Output "=== CLEAN_RESULT_JSON ==="
-Write-Output $JsonText
+if ([string]::IsNullOrWhiteSpace($JsonOut) -or $PrintJson.IsPresent) {
+    Write-Output "=== CLEAN_RESULT_JSON ==="
+    Write-Output $JsonText
+} else {
+    Write-Output ("JSON 回执已保存: {0} ({1} B)" -f $JsonFullPath, [System.Text.Encoding]::UTF8.GetByteCount($JsonText))
+}

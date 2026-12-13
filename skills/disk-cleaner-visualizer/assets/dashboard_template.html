@@ -1960,14 +1960,47 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
   const META = DATA.meta || {};
   const DISKS = Array.isArray(DATA.disks) ? DATA.disks : [];
   const SUMMARY = DATA.summary || {};
-  const VERDICT = DATA.ai_verdict || {};
-  const CATEGORIES = Array.isArray(DATA.categories) ? DATA.categories : [];
-  const TREEMAP_ROOT = (DATA.treemap && typeof DATA.treemap === "object") ? DATA.treemap : { name: "全部已扫描", bytes: 0, children: [] };
+  const VERDICT = DATA.ai_verdict || DATA.verdict || {};
+  const RAW_CATEGORIES = Array.isArray(DATA.categories) ? DATA.categories : [];
+  const RAW_TREEMAP = (DATA.treemap && typeof DATA.treemap === "object") ? DATA.treemap : null;
   const TOP_OFFENDERS = Array.isArray(DATA.top_offenders) ? DATA.top_offenders : [];
-  const RAW_MASTER = Array.isArray(DATA.master_table) ? DATA.master_table : [];
-  const ORPHAN_APPS = Array.isArray(DATA.orphan_apps) ? DATA.orphan_apps : [];
-  const DUP_GROUPS = Array.isArray(DATA.duplicate_groups) ? DATA.duplicate_groups : [];
-  const OPT_PLAN = Array.isArray(DATA.optimization_plan) ? DATA.optimization_plan : [];
+  const RAW_MASTER = Array.isArray(DATA.master_table)
+    ? DATA.master_table
+    : (Array.isArray(DATA.items) ? DATA.items : []);
+  const ORPHAN_APPS = Array.isArray(DATA.orphan_apps)
+    ? DATA.orphan_apps
+    : (Array.isArray(DATA.orphans) ? DATA.orphans : []);
+  const RAW_DUPS = Array.isArray(DATA.duplicate_groups)
+    ? DATA.duplicate_groups
+    : (Array.isArray(DATA.duplicates) ? DATA.duplicates : []);
+  const DUP_GROUPS = RAW_DUPS.map((g, idx) => {
+    const rawFiles = Array.isArray(g.files) ? g.files : [];
+    const files = rawFiles.map(f => ({
+      path: f.path || "",
+      drive: f.drive || "",
+      modified: f.modified || f.mtime_iso || "",
+      days_old: f.days_old != null ? Number(f.days_old) : (f.idle_days != null ? Number(f.idle_days) : null),
+      open_cmd: f.open_cmd || ""
+    }));
+    const sizeEach = Number(g.size_each != null ? g.size_each : g.size_bytes) || 0;
+    const copies = Number(g.copies != null ? g.copies : g.count) || files.length;
+    const reclaim = Number(g.reclaimable_bytes != null ? g.reclaimable_bytes : g.waste_bytes) || Math.max(0, sizeEach * Math.max(0, copies - 1));
+    return Object.assign({}, g, {
+      id: g.id || ("dup_" + idx),
+      file_name: g.file_name || g.name || "未命名文件",
+      size_each: sizeEach,
+      copies: copies,
+      reclaimable_bytes: reclaim,
+      files: files
+    });
+  });
+  const RAW_PLAN = Array.isArray(DATA.optimization_plan)
+    ? DATA.optimization_plan
+    : (Array.isArray(DATA.plan) ? DATA.plan : []);
+  const OPT_PLAN = RAW_PLAN.map(p => Object.assign({}, p, {
+    description: p.description || p.desc || "",
+    impact_bytes: Number(p.impact_bytes != null ? p.impact_bytes : p.reclaim_bytes) || 0
+  }));
 
   const UNIT_BASE = Number(META.unit_base) === 1024 ? 1024 : 1000;
 
@@ -1982,7 +2015,9 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
   function resolveOrphanIdleText(obj) {
     if (!obj) return "";
     if (obj.idle_label) return String(obj.idle_label);
-    const lmd = obj.last_modified_days != null ? Number(obj.last_modified_days) : (obj.days_old != null ? Number(obj.days_old) : null);
+    const lmd = obj.last_modified_days != null
+      ? Number(obj.last_modified_days)
+      : (obj.days_old != null ? Number(obj.days_old) : (obj.idle_days != null ? Number(obj.idle_days) : null));
     if (lmd != null && !isNaN(lmd) && lmd >= 0) return "已闲置 " + lmd + " 天";
     if (obj.confidence === "high") return "较久未动 · 疑似残留";
     if (obj.confidence === "medium") return "近期变动较少 · 请核对";
@@ -1993,9 +2028,12 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
   const MASTER_ROWS = RAW_MASTER.map((row, idx) => {
     const oMeta = ORPHAN_META_BY_ID.get(row.id) || (row.path ? ORPHAN_META_BY_PATH.get(String(row.path).toLowerCase()) : null);
     const idleLabel = row.idle_label || (oMeta && oMeta.idle_label) || "";
+    const rawDays = row.days_old != null ? row.days_old : row.idle_days;
     const lastModDays = row.last_modified_days != null
       ? Number(row.last_modified_days)
-      : ((oMeta && oMeta.last_modified_days != null) ? Number(oMeta.last_modified_days) : null);
+      : ((oMeta && (oMeta.last_modified_days != null || oMeta.idle_days != null))
+          ? Number(oMeta.last_modified_days != null ? oMeta.last_modified_days : oMeta.idle_days)
+          : null);
     const confidence = row.confidence || (oMeta && oMeta.confidence) || "";
     return {
       id: row.id || ("row_" + idx),
@@ -2012,9 +2050,9 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
       risk_label: row.risk_label || (row.risk === "safe" ? "放心清理" : row.risk === "protected" ? "系统保护" : "确认后清"),
       reason: row.reason || "",
       action_tip: row.action_tip || "",
-      days_old: (row.days_old === 0 || Number(row.days_old) > 0) ? Number(row.days_old) : null,
+      days_old: (rawDays != null && !isNaN(Number(rawDays)) && Number(rawDays) >= 0) ? Number(rawDays) : null,
       idle_label: idleLabel,
-      last_modified_days: lastModDays,
+      last_modified_days: (lastModDays != null && !isNaN(lastModDays)) ? lastModDays : null,
       confidence: confidence,
       open_cmd: row.open_cmd || "",
       sub_items: Array.isArray(row.sub_items) ? row.sub_items : []
@@ -2026,28 +2064,74 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
 
   const EXTRA_ORPHAN_ROWS = ORPHAN_APPS
     .filter(o => !existingIds.has(o.id) && !(o.path && existingPaths.has(o.path.toLowerCase())))
-    .map((o, idx) => ({
-      id: o.id || ("orphan_extra_" + idx),
-      name: o.app_name || "未知软件残留",
-      path: o.path || "",
-      drive: o.drive || "",
-      bytes: Number(o.bytes) || 0,
-      file_count: 0,
-      category: "orphan",
-      category_name: "软件残留",
-      kind: "orphan",
-      kind_label: "疑似残留",
-      risk: "caution",
-      risk_label: "确认后清",
-      reason: o.reason || "疑似已卸载软件遗留的数据或缓存目录",
-      action_tip: o.action_tip || "确认电脑中已不再使用该软件后，可手动移入回收站",
-      days_old: o.last_modified_days != null ? Number(o.last_modified_days) : null,
-      idle_label: o.idle_label || "",
-      last_modified_days: o.last_modified_days != null ? Number(o.last_modified_days) : null,
-      confidence: o.confidence || "",
-      open_cmd: o.open_cmd || "",
-      sub_items: []
-    }));
+    .map((o, idx) => {
+      const oDays = o.last_modified_days != null ? Number(o.last_modified_days) : (o.idle_days != null ? Number(o.idle_days) : null);
+      return {
+        id: o.id || ("orphan_extra_" + idx),
+        name: o.app_name || o.name || "未知软件残留",
+        path: o.path || "",
+        drive: o.drive || "",
+        bytes: Number(o.bytes) || 0,
+        file_count: 0,
+        category: "orphan",
+        category_name: "软件残留",
+        kind: "orphan",
+        kind_label: "疑似残留",
+        risk: "caution",
+        risk_label: "确认后清",
+        reason: o.reason || "疑似已卸载软件遗留的数据或缓存目录",
+        action_tip: o.action_tip || "确认电脑中已不再使用该软件后，可手动移入回收站",
+        days_old: (oDays != null && !isNaN(oDays)) ? oDays : null,
+        idle_label: o.idle_label || "",
+        last_modified_days: (oDays != null && !isNaN(oDays)) ? oDays : null,
+        confidence: o.confidence || "",
+        open_cmd: o.open_cmd || "",
+        sub_items: []
+      };
+    });
+
+  /* Auto-derive Categories & Treemap if omitted in lean model-authored JSON */
+  const FALLBACK_COLORS = ["#0071E3", "#10B981", "#F59E0B", "#8B5CF6", "#EC4899", "#06B6D4", "#6366F1", "#64748B"];
+  const CATEGORIES = RAW_CATEGORIES.length > 0 ? RAW_CATEGORIES : (function () {
+    const map = new Map();
+    MASTER_ROWS.forEach(r => {
+      if (r.bytes <= 0) return;
+      const key = r.category || "other";
+      const cur = map.get(key) || { id: key, name: r.category_name || "其他", bytes: 0 };
+      cur.bytes += r.bytes;
+      map.set(key, cur);
+    });
+    return Array.from(map.values())
+      .sort((a, b) => b.bytes - a.bytes)
+      .map((c, i) => Object.assign(c, { color: FALLBACK_COLORS[i % FALLBACK_COLORS.length] }));
+  })();
+
+  const TREEMAP_ROOT = (RAW_TREEMAP && Array.isArray(RAW_TREEMAP.children) && RAW_TREEMAP.children.length > 0)
+    ? RAW_TREEMAP
+    : {
+        name: "全部已扫描",
+        bytes: MASTER_ROWS.reduce((s, r) => s + r.bytes, 0),
+        children: MASTER_ROWS.filter(r => r.bytes > 0).slice(0, 14).map(r => ({
+          id: r.id,
+          name: r.name,
+          path: r.path,
+          drive: r.drive,
+          bytes: r.bytes,
+          risk: r.risk,
+          category: r.category,
+          desc: r.reason,
+          action_tip: r.action_tip,
+          open_cmd: r.open_cmd,
+          children: (r.sub_items || []).filter(sub => Number(sub.bytes) > 0).map(sub => ({
+            name: sub.display_name || sub.name || "子目录",
+            path: sub.path || "",
+            bytes: Number(sub.bytes) || 0,
+            risk: r.risk,
+            category: r.category,
+            desc: sub.note || ""
+          }))
+        }))
+      };
 
   const ALL_ORPHAN_ROWS = MASTER_ROWS.filter(r => r.kind === "orphan").concat(EXTRA_ORPHAN_ROWS);
 
@@ -2088,7 +2172,6 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
 
   /* Category Color Map */
   const CAT_COLOR_MAP = new Map();
-  const FALLBACK_COLORS = ["#0071E3", "#10B981", "#F59E0B", "#8B5CF6", "#EC4899", "#06B6D4", "#6366F1", "#64748B"];
   CATEGORIES.forEach((c, i) => {
     CAT_COLOR_MAP.set(c.id, c.color || FALLBACK_COLORS[i % FALLBACK_COLORS.length]);
   });
@@ -2226,11 +2309,11 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
 
   /* ── Render Header ──────────────────────────────────── */
   function renderHeader() {
-    const tier = Number(META.tier) || 2;
-    const tierNames = { 1: "第 1 档 · 轻量快清", 2: "第 2 档 · 深度扫雷", 3: "第 3 档 · 终极全盘优化" };
+    const tier = Number(META.tier != null ? META.tier : DATA.tier) || 2;
+    const tierNames = { 1: "第 1 档 · 轻量快清", 2: "第 2 档 · 深度排查", 3: "第 3 档 · 终极全盘审计" };
     const tierPill = document.getElementById("tier-pill");
     if (tierPill) {
-      tierPill.textContent = META.tier_name || tierNames[tier] || tierNames[2];
+      tierPill.textContent = META.tier_name || DATA.tier_name || tierNames[tier] || tierNames[2];
       tierPill.className = "pill pill-tier" + (tier === 3 ? " tier-3" : "");
     }
 
@@ -2241,8 +2324,16 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
     const parts = [];
     parts.push("已扫描 " + esc(drivesText));
     if (META.scan_time) parts.push(esc(META.scan_time));
-    if (META.elapsed_seconds != null) parts.push("耗时 " + Number(META.elapsed_seconds).toFixed(1) + "s");
-    if (META.total_files_scanned) parts.push("覆盖 " + formatCount(META.total_files_scanned) + " 个文件");
+    const elapsed = Number(META.elapsed_seconds);
+    if (META.elapsed_seconds != null && !isNaN(elapsed) && elapsed > 0) {
+      parts.push("耗时 " + elapsed.toFixed(1) + "s");
+    }
+    const filesScanned = Number(META.total_files_scanned);
+    if (!isNaN(filesScanned) && filesScanned > 0) {
+      parts.push("覆盖 " + formatCount(filesScanned) + " 个文件");
+    } else {
+      parts.push("AI 深度探查");
+    }
     if (META.timed_out) parts.push('<span style="color:var(--caution);font-weight:600;">部分深层目录已超时跳过</span>');
 
     const sub = document.getElementById("header-sub");
@@ -2328,9 +2419,15 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
     }
 
     /* Right Focal Card */
-    const safeBytes = Number(SUMMARY.safe_cleanable_bytes) || 0;
-    const cautionBytes = Number(SUMMARY.caution_cleanable_bytes) || 0;
-    const protectedBytes = Number(SUMMARY.protected_bytes) || 0;
+    const safeBytes = SUMMARY.safe_cleanable_bytes != null
+      ? (Number(SUMMARY.safe_cleanable_bytes) || 0)
+      : MASTER_ROWS.filter(r => r.risk === "safe").reduce((s, r) => s + r.bytes, 0);
+    const cautionBytes = SUMMARY.caution_cleanable_bytes != null
+      ? (Number(SUMMARY.caution_cleanable_bytes) || 0)
+      : MASTER_ROWS.filter(r => r.risk === "caution").reduce((s, r) => s + r.bytes, 0);
+    const protectedBytes = SUMMARY.protected_bytes != null
+      ? (Number(SUMMARY.protected_bytes) || 0)
+      : MASTER_ROWS.filter(r => r.risk === "protected").reduce((s, r) => s + r.bytes, 0);
     const safeCount = SUMMARY.safe_count != null ? Number(SUMMARY.safe_count) : MASTER_ROWS.filter(r => r.risk === "safe").length;
     const cautionCount = SUMMARY.caution_count != null ? Number(SUMMARY.caution_count) : MASTER_ROWS.filter(r => r.risk === "caution").length;
     const protectedCount = SUMMARY.protected_count != null ? Number(SUMMARY.protected_count) : MASTER_ROWS.filter(r => r.risk === "protected").length;
@@ -2707,16 +2804,20 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
   }
 
   /* ── Screen 3: Tabs, Filters & Master Table ─────────── */
-  function buildTabs() {
+  function getAvailableTabs() {
     const safeCnt = MASTER_ROWS.filter(r => r.risk === "safe").length;
     const cautionCnt = MASTER_ROWS.filter(r => r.risk === "caution").length;
     const protectedCnt = MASTER_ROWS.filter(r => r.risk === "protected").length;
 
     const tabs = [
-      { id: "all", label: "总表全部", count: MASTER_ROWS.length },
-      { id: "safe", label: "🟢 放心清理", count: safeCnt },
-      { id: "caution", label: "🟡 确认后清", count: cautionCnt }
+      { id: "all", label: "总表全部", count: MASTER_ROWS.length }
     ];
+    if (safeCnt > 0) {
+      tabs.push({ id: "safe", label: "🟢 放心清理", count: safeCnt });
+    }
+    if (cautionCnt > 0) {
+      tabs.push({ id: "caution", label: "🟡 确认后清", count: cautionCnt });
+    }
     if (ALL_ORPHAN_ROWS.length > 0) {
       tabs.push({ id: "orphan", label: "👻 软件残留", count: ALL_ORPHAN_ROWS.length });
     }
@@ -2726,7 +2827,17 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
     if (OPT_PLAN.length > 0) {
       tabs.push({ id: "plan", label: "🗂️ 全面优化方案", count: OPT_PLAN.length });
     }
-    tabs.push({ id: "protected", label: "🔴 系统保护", count: protectedCnt });
+    if (protectedCnt > 0) {
+      tabs.push({ id: "protected", label: "🔴 系统保护", count: protectedCnt });
+    }
+    return tabs;
+  }
+
+  function buildTabs() {
+    const tabs = getAvailableTabs();
+    if (!tabs.some(t => t.id === state.activeTab)) {
+      state.activeTab = "all";
+    }
 
     const bar = document.getElementById("tab-bar");
     bar.innerHTML = "";
@@ -3013,6 +3124,7 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
               '<span class="dup-save">可省 ' + formatBytes(g.reclaimable_bytes) + "</span>" +
             "</div>" +
           "</div>" +
+          (g.note ? '<div class="dup-copy-row" style="background:var(--surface-subtle);color:var(--ink-secondary);font-size:12px;">' + esc(g.note) + "</div>" : "") +
           '<div class="dup-copies">';
 
       files.forEach((f, fi) => {
@@ -3057,8 +3169,14 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
 
     let html = '<div class="plan-grid">';
     OPT_PLAN.forEach(card => {
-      const p = String(card.priority || "中");
-      const pCls = p.includes("高") ? "prio-high" : p.includes("低") ? "prio-low" : "prio-mid";
+      const rawP = String(card.priority || "中").trim();
+      const upP = rawP.toUpperCase();
+      const isHigh = rawP.includes("高") || upP === "P0";
+      const isLow = rawP.includes("低") || upP === "P2" || upP === "P3";
+      const pCls = isHigh ? "prio-high" : isLow ? "prio-low" : "prio-mid";
+      const pLabel = (upP === "P0" || upP === "P1" || upP === "P2" || upP === "P3")
+        ? (upP + " · " + (isHigh ? "高优先级" : isLow ? "低优先级" : "中优先级"))
+        : (rawP.endsWith("优先级") ? rawP : (rawP + "优先级"));
       const impactText = card.impact_label || (Number(card.impact_bytes) > 0 ? ("预计释放 " + formatBytes(card.impact_bytes)) : "提升整洁度");
       const steps = Array.isArray(card.steps) ? card.steps.filter(Boolean) : [];
 
@@ -3067,7 +3185,7 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
           '<div class="plan-top">' +
             '<div class="plan-badges">' +
               (card.area ? '<span class="cat-pill">' + esc(card.area) + "</span>" : "") +
-              '<span class="prio-pill ' + pCls + '">' + esc(p) + "优先级</span>" +
+              '<span class="prio-pill ' + pCls + '">' + esc(pLabel) + "</span>" +
             "</div>" +
             '<span class="impact-pill num">' + esc(impactText) + "</span>" +
           "</div>" +
@@ -3231,6 +3349,11 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
   }
 
   function jumpToTab(tabId) {
+    const avail = getAvailableTabs();
+    if (!avail.some(t => t.id === tabId)) {
+      showToast("当前报告中暂无该分类项目");
+      return;
+    }
     state.activeTab = tabId;
     state.catFilter = null;
     const { total, used } = getDiskTotals();

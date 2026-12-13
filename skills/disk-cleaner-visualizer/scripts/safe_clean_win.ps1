@@ -14,6 +14,7 @@
     powershell -ExecutionPolicy Bypass -File scripts\safe_clean_win.ps1 -Paths "D:\Downloads\old_setup.exe" -Yes
 #>
 param(
+    [string]$TargetsJson = "",
     [string]$ScanJson = "",
     [string]$Ids = "",
     [switch]$AllSafe,
@@ -430,33 +431,59 @@ function Test-ProtectedGuardrail([string]$rawPath, [string]$scanRisk = "") {
 }
 
 # ==============================================================================
-# 2. 读取 -ScanJson 并解析待清理目标列表
+# 2. 读取 -TargetsJson / -ScanJson 并解析待清理目标列表
 # ==============================================================================
 $ItemsById = @{}
 $ItemsByPath = @{}
 $DupGroupsById = @{}
 $ActionGroupsById = @{}
 $SafePrimaryItems = New-Object 'System.Collections.Generic.List[object]'
+$FlatTargetEntries = New-Object 'System.Collections.Generic.List[object]'
 $OverlayKinds = @("large_file", "stale", "duplicate")
 
-if (-not [string]::IsNullOrWhiteSpace($ScanJson)) {
-    if (-not (Test-Path -LiteralPath $ScanJson)) {
-        Write-Error "找不到扫描报告 JSON：$ScanJson"
+$EffectiveJsonPath = if (-not [string]::IsNullOrWhiteSpace($TargetsJson)) { $TargetsJson } else { $ScanJson }
+
+if (-not [string]::IsNullOrWhiteSpace($EffectiveJsonPath)) {
+    if (-not (Test-Path -LiteralPath $EffectiveJsonPath)) {
+        Write-Error "找不到目标/扫描 JSON：$EffectiveJsonPath"
         exit 1
     }
     try {
-        $scanRaw = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($ScanJson), [System.Text.Encoding]::UTF8)
+        $scanRaw = [System.IO.File]::ReadAllText([System.IO.Path]::GetFullPath($EffectiveJsonPath), [System.Text.Encoding]::UTF8)
         $scanData = $scanRaw | ConvertFrom-Json
 
-        if ($scanData.PSObject.Properties["master_table"] -and $null -ne $scanData.master_table) {
-            foreach ($row in @($scanData.master_table)) {
-                if ($null -eq $row) { continue }
+        if ($scanData -is [System.Array]) {
+            foreach ($el in $scanData) {
+                if ($null -eq $el) { continue }
+                if ($el -is [string]) {
+                    if (-not [string]::IsNullOrWhiteSpace($el)) {
+                        $FlatTargetEntries.Add([ordered]@{ id = ""; name = $el; path = $el; risk = "caution"; kind = "" })
+                    }
+                } elseif ($el.PSObject.Properties["path"] -and -not [string]::IsNullOrWhiteSpace($el.path)) {
+                    $ep = [string]$el.path
+                    $er = if ($el.PSObject.Properties["risk"]) { ([string]$el.risk).ToLower() } else { "caution" }
+                    $ek = if ($el.PSObject.Properties["kind"]) { ([string]$el.kind).ToLower() } else { "" }
+                    $en = if ($el.PSObject.Properties["name"]) { [string]$el.name } else { $ep }
+                    $eid = if ($el.PSObject.Properties["id"]) { [string]$el.id } else { "" }
+                    $enp = Get-NormPath $ep
+                    if ($er -eq "protected" -and -not [string]::IsNullOrEmpty($enp)) { [void]$ScanProtectedPaths.Add($enp) }
+                    $FlatTargetEntries.Add([ordered]@{ id = $eid; name = $en; path = $ep; risk = $er; kind = $ek })
+                }
+            }
+        } else {
+            # 支持 v2.0 精简模型报告 (items / orphans / duplicates) 以及 v1.x (master_table / orphan_apps / duplicate_groups)
+            $tableRows = New-Object 'System.Collections.Generic.List[object]'
+            if ($scanData.PSObject.Properties["master_table"] -and $null -ne $scanData.master_table) {
+                foreach ($row in @($scanData.master_table)) { if ($null -ne $row) { $tableRows.Add($row) } }
+            }
+            if ($scanData.PSObject.Properties["items"] -and $null -ne $scanData.items) {
+                foreach ($row in @($scanData.items)) { if ($null -ne $row) { $tableRows.Add($row) } }
+            }
+            foreach ($row in $tableRows) {
                 $rid = if ($row.PSObject.Properties["id"]) { [string]$row.id } else { "" }
                 $rpath = if ($row.PSObject.Properties["path"]) { [string]$row.path } else { "" }
                 $rrisk = if ($row.PSObject.Properties["risk"]) { ([string]$row.risk).ToLower() } else { "caution" }
                 $rkind = if ($row.PSObject.Properties["kind"]) { ([string]$row.kind).ToLower() } else { "" }
-                $rname = if ($row.PSObject.Properties["name"]) { [string]$row.name } else { $rpath }
-
                 if (-not [string]::IsNullOrEmpty($rid)) { $ItemsById[$rid] = $row }
                 $np = Get-NormPath $rpath
                 if (-not [string]::IsNullOrEmpty($np)) {
@@ -467,36 +494,40 @@ if (-not [string]::IsNullOrWhiteSpace($ScanJson)) {
                     $SafePrimaryItems.Add($row)
                 }
             }
-        }
-        if ($scanData.PSObject.Properties["orphan_apps"] -and $null -ne $scanData.orphan_apps) {
-            foreach ($oa in @($scanData.orphan_apps)) {
-                if ($null -eq $oa) { continue }
-                $oid = if ($oa.PSObject.Properties["id"]) { [string]$oa.id } else { "" }
-                if (-not [string]::IsNullOrEmpty($oid) -and -not $ItemsById.ContainsKey($oid)) {
-                    $ItemsById[$oid] = $oa
+            foreach ($orphProp in @("orphan_apps", "orphans")) {
+                if ($scanData.PSObject.Properties[$orphProp] -and $null -ne $scanData.$orphProp) {
+                    foreach ($oa in @($scanData.$orphProp)) {
+                        if ($null -eq $oa) { continue }
+                        $oid = if ($oa.PSObject.Properties["id"]) { [string]$oa.id } else { "" }
+                        if (-not [string]::IsNullOrEmpty($oid) -and -not $ItemsById.ContainsKey($oid)) {
+                            $ItemsById[$oid] = $oa
+                        }
+                    }
                 }
             }
-        }
-        if ($scanData.PSObject.Properties["duplicate_groups"] -and $null -ne $scanData.duplicate_groups) {
-            foreach ($dg in @($scanData.duplicate_groups)) {
-                if ($null -eq $dg) { continue }
-                $did = if ($dg.PSObject.Properties["id"]) { [string]$dg.id } else { "" }
-                if (-not [string]::IsNullOrEmpty($did)) {
-                    $DupGroupsById[$did] = $dg
+            foreach ($dupProp in @("duplicate_groups", "duplicates")) {
+                if ($scanData.PSObject.Properties[$dupProp] -and $null -ne $scanData.$dupProp) {
+                    foreach ($dg in @($scanData.$dupProp)) {
+                        if ($null -eq $dg) { continue }
+                        $did = if ($dg.PSObject.Properties["id"]) { [string]$dg.id } else { "" }
+                        if (-not [string]::IsNullOrEmpty($did) -and -not $DupGroupsById.ContainsKey($did)) {
+                            $DupGroupsById[$did] = $dg
+                        }
+                    }
                 }
             }
-        }
-        if ($scanData.PSObject.Properties["action_groups"] -and $null -ne $scanData.action_groups) {
-            foreach ($ag in @($scanData.action_groups)) {
-                if ($null -eq $ag) { continue }
-                $aid = if ($ag.PSObject.Properties["id"]) { [string]$ag.id } else { "" }
-                if (-not [string]::IsNullOrEmpty($aid)) {
-                    $ActionGroupsById[$aid] = $ag
+            if ($scanData.PSObject.Properties["action_groups"] -and $null -ne $scanData.action_groups) {
+                foreach ($ag in @($scanData.action_groups)) {
+                    if ($null -eq $ag) { continue }
+                    $aid = if ($ag.PSObject.Properties["id"]) { [string]$ag.id } else { "" }
+                    if (-not [string]::IsNullOrEmpty($aid)) {
+                        $ActionGroupsById[$aid] = $ag
+                    }
                 }
             }
         }
     } catch {
-        Write-Error ("读取 ScanJson 失败：{0}" -f $_.Exception.Message)
+        Write-Error ("读取目标/扫描 JSON 失败：{0}" -f $_.Exception.Message)
         exit 1
     }
 }
@@ -519,9 +550,16 @@ function Add-Candidate([string]$id, [string]$name, [string]$path, [string]$risk,
     })
 }
 
+# 若传入了扁平路径列表 JSON（且未指定 -Ids / -AllSafe），直接加入候选队列（仍受全套安全围栏保护）
+if ($FlatTargetEntries.Count -gt 0 -and (-not $AllSafe.IsPresent) -and [string]::IsNullOrWhiteSpace($Ids)) {
+    foreach ($fe in $FlatTargetEntries) {
+        Add-Candidate $fe.id $fe.name $fe.path $fe.risk $fe.kind
+    }
+}
+
 if ($AllSafe.IsPresent) {
-    if ([string]::IsNullOrWhiteSpace($ScanJson)) {
-        Write-Error "使用 -AllSafe 时必须同时传入 -ScanJson <扫描结果JSON路径>。"
+    if ([string]::IsNullOrWhiteSpace($EffectiveJsonPath)) {
+        Write-Error "使用 -AllSafe 时必须同时传入 -TargetsJson 或 -ScanJson <JSON路径>。"
         exit 1
     }
     foreach ($row in $SafePrimaryItems) {
@@ -533,8 +571,8 @@ if ($AllSafe.IsPresent) {
 }
 
 if (-not [string]::IsNullOrWhiteSpace($Ids)) {
-    if ([string]::IsNullOrWhiteSpace($ScanJson)) {
-        Write-Error "使用 -Ids 时必须同时传入 -ScanJson <扫描结果JSON路径>。"
+    if ([string]::IsNullOrWhiteSpace($EffectiveJsonPath)) {
+        Write-Error "使用 -Ids 时必须同时传入 -TargetsJson 或 -ScanJson <JSON路径>。"
         exit 1
     }
     foreach ($rawId in ($Ids -split '[,;\s]+')) {

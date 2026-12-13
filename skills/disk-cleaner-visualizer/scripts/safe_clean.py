@@ -826,10 +826,11 @@ def _parse_paths_arg(raw_paths: List[str]) -> List[str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="安全硬盘清理执行器（默认仅预演；加 --yes 后默认移入废纸篓/回收站）")
-    parser.add_argument("--scan-json", default="", help="scan_disk.py 生成的扫描 JSON 路径")
+    parser = argparse.ArgumentParser(description="安全硬盘清理执行器 v2.0（默认仅预演；加 --yes 后默认移入废纸篓/回收站）")
+    parser.add_argument("--targets-json", default="", help="v2.0 模型体检 JSON（支持 items[] / 扁平路径对象数组 / 纯路径数组）")
+    parser.add_argument("--scan-json", default="", help="兼容旧版：扫描 JSON 路径（等同 --targets-json）")
     parser.add_argument("--ids", default="", help="逗号分隔的清理项 ID（如 mac_brew_cache,orphan_1）")
-    parser.add_argument("--all-safe", action="store_true", help="选中扫描报告中全部互斥的无损清理项（risk==safe，不含叠加项）")
+    parser.add_argument("--all-safe", action="store_true", help="选中报告中全部互斥的无损清理项（risk==safe，不含叠加项）")
     parser.add_argument("--paths", action="append", default=[], help="用户明确批准的绝对路径（逗号分隔或多次传入，适合删除重复文件副本或单个大文件）")
     parser.add_argument("--mode", choices=["trash", "permanent"], default="trash", help="清理方式：trash=移入废纸篓/回收站（默认，可撤回），permanent=直接永久删除")
     parser.add_argument("--dry-run", action="store_true", help="只做预演展示，不触碰任何文件")
@@ -843,22 +844,54 @@ def main() -> int:
     dry_run = bool(args.dry_run or not args.yes)
 
     scan_data: Optional[Dict[str, Any]] = None
+    flat_targets_list: List[Dict[str, Any]] = []
     protected_paths_from_scan: Set[str] = set()
     protected_ids_from_scan: Set[str] = set()
+    master_rows_all: List[Dict[str, Any]] = []
     master_by_id: Dict[str, Dict[str, Any]] = {}
     dup_by_id: Dict[str, Dict[str, Any]] = {}
     orphan_by_id: Dict[str, Dict[str, Any]] = {}
     group_by_id: Dict[str, Dict[str, Any]] = {}
 
-    if args.scan_json:
-        sj_path = Path(args.scan_json).expanduser().resolve()
+    json_source_arg = args.targets_json or args.scan_json
+    if json_source_arg:
+        sj_path = Path(json_source_arg).expanduser().resolve()
         if not sj_path.exists():
-            print(f"错误：找不到扫描 JSON 文件: {sj_path}", file=sys.stderr)
+            print(f"错误：找不到目标 JSON 文件: {sj_path}", file=sys.stderr)
             return 1
-        scan_data = json.loads(sj_path.read_text(encoding="utf-8"))
-        for row in scan_data.get("master_table", []):
-            if not isinstance(row, dict):
-                continue
+        raw_loaded = json.loads(sj_path.read_text(encoding="utf-8"))
+        if isinstance(raw_loaded, list):
+            # 支持扁平数组：["/path1", "/path2"] 或 [{"path": "...", "risk": "...", "id": "..."}]
+            for idx_f, elem in enumerate(raw_loaded, start=1):
+                if isinstance(elem, str) and elem.strip():
+                    flat_targets_list.append({
+                        "id": f"target_{idx_f}",
+                        "name": os.path.basename(elem.strip().rstrip("\\/")) or elem.strip(),
+                        "path": elem.strip(),
+                        "risk": "caution",
+                        "kind": "custom_path",
+                        "bytes": 0,
+                    })
+                elif isinstance(elem, dict) and elem.get("path"):
+                    row = dict(elem)
+                    row.setdefault("id", f"target_{idx_f}")
+                    row.setdefault("name", os.path.basename(str(row["path"]).rstrip("\\/")) or str(row["path"]))
+                    row.setdefault("kind", "custom_path")
+                    row.setdefault("bytes", 0)
+                    flat_targets_list.append(row)
+            master_rows_all = flat_targets_list
+            scan_data = {"items": flat_targets_list}
+        elif isinstance(raw_loaded, dict):
+            scan_data = raw_loaded
+            # 同时兼容 v2.0 精简 report.json (items/orphans/duplicates) 与 v1.x (master_table/orphan_apps/duplicate_groups)
+            rows_from_doc = []
+            if isinstance(scan_data.get("master_table"), list):
+                rows_from_doc.extend(scan_data["master_table"])
+            if isinstance(scan_data.get("items"), list):
+                rows_from_doc.extend(scan_data["items"])
+            master_rows_all = [r for r in rows_from_doc if isinstance(r, dict)]
+
+        for row in master_rows_all:
             rid = str(row.get("id", ""))
             if rid:
                 master_by_id[rid] = row
@@ -869,15 +902,19 @@ def main() -> int:
                 if rp:
                     protected_paths_from_scan.add(norm_abs(str(rp)))
                     protected_paths_from_scan.add(norm_path(str(rp)))
-        for g in scan_data.get("duplicate_groups", []):
-            if isinstance(g, dict) and g.get("id"):
-                dup_by_id[str(g["id"])] = g
-        for o in scan_data.get("orphan_apps", []):
-            if isinstance(o, dict) and o.get("id"):
-                orphan_by_id[str(o["id"])] = o
-        for ag in scan_data.get("action_groups", []):
-            if isinstance(ag, dict) and ag.get("id"):
-                group_by_id[str(ag["id"])] = ag
+
+        if isinstance(scan_data, dict):
+            for key_d in ("duplicate_groups", "duplicates"):
+                for g in scan_data.get(key_d, []) or []:
+                    if isinstance(g, dict) and g.get("id"):
+                        dup_by_id[str(g["id"])] = g
+            for key_o in ("orphan_apps", "orphans"):
+                for o in scan_data.get(key_o, []) or []:
+                    if isinstance(o, dict) and o.get("id"):
+                        orphan_by_id[str(o["id"])] = o
+            for ag in scan_data.get("action_groups", []) or []:
+                if isinstance(ag, dict) and ag.get("id"):
+                    group_by_id[str(ag["id"])] = ag
 
     # 汇总待操作任务列表
     # 每项: {id, name, path, kind, estimated_bytes, action_kind}
@@ -899,13 +936,22 @@ def main() -> int:
             "estimated_bytes": est_bytes,
         })
 
+    # 若传入的是扁平路径数组且未显式限定 --all-safe / --ids，直接将数组内项入队（同样逐一经受硬护栏检查）
+    if flat_targets_list and not args.all_safe and not args.ids:
+        for row in flat_targets_list:
+            _enqueue(
+                str(row.get("id", "")),
+                str(row.get("name", row.get("path", ""))),
+                str(row.get("path", "")),
+                str(row.get("kind", "custom_path")),
+                int(row.get("bytes", 0) or 0),
+            )
+
     if args.all_safe:
         if not scan_data:
-            print("错误：使用 --all-safe 必须同时指定 --scan-json <路径>", file=sys.stderr)
+            print("错误：使用 --all-safe 必须同时指定 --targets-json 或 --scan-json <路径>", file=sys.stderr)
             return 1
-        for row in scan_data.get("master_table", []):
-            if not isinstance(row, dict):
-                continue
+        for row in master_rows_all:
             if row.get("risk") != "safe":
                 continue
             if row.get("kind") in OVERLAY_KINDS:
@@ -915,12 +961,12 @@ def main() -> int:
                 str(row.get("name", row.get("path", ""))),
                 str(row.get("path", "")),
                 str(row.get("kind", "cache")),
-                int(row.get("bytes", 0)),
+                int(row.get("bytes", 0) or 0),
             )
 
     if args.ids:
         if not scan_data:
-            print("错误：使用 --ids 必须同时指定 --scan-json <路径>", file=sys.stderr)
+            print("错误：使用 --ids 必须同时指定 --targets-json 或 --scan-json <路径>", file=sys.stderr)
             return 1
         req_ids = [x.strip() for x in re.split(r"[,，]+", args.ids) if x.strip()]
         for rid in req_ids:

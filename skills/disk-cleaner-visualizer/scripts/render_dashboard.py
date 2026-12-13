@@ -214,8 +214,11 @@ def _load_disks(model_data: Dict[str, Any], drives_json_path: str) -> Tuple[List
     excl_raw = model_data.get("excluded_drives") or []
     if isinstance(excl_raw, list) and excl_raw:
         def _drv_key(s: Any) -> str:
-            t = str(s).strip().upper().replace("/", "\\")
-            return t[:2] if len(t) >= 2 and t[1] == ":" else t.rstrip("\\")
+            t = str(s).strip()
+            if t in ("/", "\\"):
+                return "/"
+            tu = t.upper().replace("/", "\\")
+            return tu[:2] if len(tu) >= 2 and tu[1] == ":" else tu.rstrip("\\")
         excl_keys = {_drv_key(x) for x in excl_raw}
         for d in norm_disks:
             if _drv_key(d.get("mount", "")) in excl_keys:

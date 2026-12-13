@@ -2392,6 +2392,8 @@ const REPORT_DATA = __DISK_REPORT_DATA__;
           badgeCls = "yes"; badgeText = "完整"; cardCls = "scanned";
         } else if (st === "partial_timeout") {
           badgeCls = "partial"; badgeText = "部分扫描"; cardCls = "scanned";
+        } else if (st === "excluded") {
+          badgeCls = "no"; badgeText = "已排除"; cardCls = "unscanned";
         } else if (st === "not_selected") {
           badgeCls = "no"; badgeText = "未选"; cardCls = "unscanned";
         } else {

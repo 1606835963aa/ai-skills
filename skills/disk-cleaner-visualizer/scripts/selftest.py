@@ -156,16 +156,18 @@ def main():
                 else:
                     print(f"SKIP {name} junction 夹具创建失败（环境限制）")
 
-        # ---- render_dashboard：excluded_drives ----
+        # ---- render_dashboard：excluded_drives（动态取本机首盘，兼容 Windows 与 macOS/Linux） ----
+        drives_out = tmp / "drives-for-render.json"
+        drives_data = py_probe(["drives"], drives_out)
+        drives_list = drives_data.get("drives") or []
+        sample_mount = str(drives_list[0].get("mount")) if drives_list else ("C:\\" if sys.platform.startswith("win") else "/")
         report = {
             "tier": 1,
-            "excluded_drives": ["C:\\"],
+            "excluded_drives": [sample_mount],
             "verdict": {"headline": "自检报告", "bullets": ["测试"]},
-            "items": [{"id": "t1", "name": "测试项", "path": "C:\\test", "bytes": 1048576, "risk": "safe", "category": "cache", "reason": "自检", "action_tip": "自检", "idle_days": 0}],
+            "items": [{"id": "t1", "name": "测试项", "path": str(tmp / "sample_cache"), "bytes": 1048576, "risk": "safe", "category": "cache", "reason": "自检", "action_tip": "自检", "idle_days": 0}],
         }
         (tmp / "report.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
-        drives_out = tmp / "drives-for-render.json"
-        py_probe(["drives"], drives_out)
         for name, script in [("py", RENDER_PY)] + ([("ps", RENDER_PS)] if PS_EXE else []):
             html = tmp / f"report-{name}.html"
             if name == "py":

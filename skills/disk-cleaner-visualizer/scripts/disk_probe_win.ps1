@@ -131,7 +131,12 @@ function Write-ProgressHeartbeat([string]$label) {
         $script:LastProgressAt = $now
         $script:LastProgressFiles = $script:TotalFilesScanned
         try {
-            [Console]::Out.WriteLine(("[进度] 已扫 {0:N0} 个文件 ({1}, 耗时 {2:N1}s)..." -f $script:TotalFilesScanned, $label, ($now - $StartTime).TotalSeconds))
+            $msg = "[进度] 已扫 {0:N0} 个文件 ({1}, 耗时 {2:N1}s)..." -f $script:TotalFilesScanned, $label, ($now - $StartTime).TotalSeconds
+            if (-not [string]::IsNullOrWhiteSpace($OutFile) -and (-not $PrintJson.IsPresent)) {
+                [Console]::Out.WriteLine($msg)
+            } else {
+                [Console]::Error.WriteLine($msg)
+            }
         } catch {}
     }
 }

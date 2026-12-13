@@ -210,6 +210,17 @@ def _load_disks(model_data: Dict[str, Any], drives_json_path: str) -> Tuple[List
             "scan_status": str(d.get("scan_status") or ("complete" if scanned else "not_selected")),
             "scanned_items_count": int(d.get("scanned_items_count", 0)),
         })
+    # report.json 顶层 excluded_drives（如 ["D:\\"] 或 ["D"]）：明确未扫描的盘标 excluded，避免误读为已审计
+    excl_raw = model_data.get("excluded_drives") or []
+    if isinstance(excl_raw, list) and excl_raw:
+        def _drv_key(s: Any) -> str:
+            t = str(s).strip().upper().replace("/", "\\")
+            return t[:2] if len(t) >= 2 and t[1] == ":" else t.rstrip("\\")
+        excl_keys = {_drv_key(x) for x in excl_raw}
+        for d in norm_disks:
+            if _drv_key(d.get("mount", "")) in excl_keys:
+                d["scanned"] = False
+                d["scan_status"] = "excluded"
     return norm_disks, unit_base, os_name
 
 

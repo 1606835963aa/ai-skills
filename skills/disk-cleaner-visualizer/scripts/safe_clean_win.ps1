@@ -914,6 +914,11 @@ foreach ($cand in $Candidates) {
     if ($isLeaf) { $isClearContents = $false }
 
     $preBytes = Get-PathSizeBytes $p
+    $resolvedP = $p
+    try {
+        $itemInfo = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if ($null -ne $itemInfo -and $itemInfo.Target) { $resolvedP = [string]($itemInfo.Target -join ";") }
+    } catch {}
 
     # 第三道门：Windows 回收站容量溢出守卫（-Mode trash 下无论 DryRun 还是 Yes 均检查）
     $willOverflowPermanent = $false
@@ -967,6 +972,7 @@ foreach ($cand in $Candidates) {
             id                         = $cand.id
             name                       = $cand.name
             path                       = $p
+            resolved_path              = $resolvedP
             action                     = $actionName
             status                     = "dry_run"
             planned_bytes              = $preBytes
@@ -993,6 +999,7 @@ foreach ($cand in $Candidates) {
                 id            = $cand.id
                 name          = $cand.name
                 path          = $p
+                resolved_path = $resolvedP
                 action        = $actionName
                 status        = "emptied"
                 planned_bytes = $preBytes
@@ -1051,6 +1058,7 @@ foreach ($cand in $Candidates) {
             name          = $cand.name
             path          = $p
             action        = $actionName
+            resolved_path = $resolvedP
             status        = if ($clr.skipped -gt 0) { "partial_cleaned" } else { "cleaned" }
             planned_bytes = $preBytes
             freed_bytes   = [int64]$clr.freed
@@ -1073,6 +1081,7 @@ foreach ($cand in $Candidates) {
                 name                       = $cand.name
                 path                       = $p
                 action                     = $actionName
+                resolved_path              = $resolvedP
                 status                     = if ($willOverflowPermanent) { "permanently_deleted_overflow" } elseif ($Mode -eq "permanent") { "deleted" } else { "trashed" }
                 planned_bytes              = $preBytes
                 freed_bytes                = $res.bytes
@@ -1130,6 +1139,7 @@ foreach ($cand in $Candidates) {
                 name                       = $cand.name
                 path                       = $p
                 action                     = $actionName
+                resolved_path              = $resolvedP
                 status                     = if ($willOverflowPermanent) { "permanently_deleted_overflow" } elseif ($Mode -eq "permanent") { "deleted" } else { "trashed" }
                 planned_bytes              = $preBytes
                 freed_bytes                = $freed

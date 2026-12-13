@@ -1234,6 +1234,8 @@ def main() -> int:
         else:
             op_label = "移入废纸篓/回收站（可撤回）" if args.mode == "trash" else "永久删除"
 
+        resolved_path = os.path.realpath(tpath)
+
         if dry_run:
             total_freed_bytes += real_bytes
             if effective_permanent:
@@ -1248,6 +1250,7 @@ def main() -> int:
                 "freed_bytes": real_bytes,
                 "freed_human": fmt_size(real_bytes),
                 "permanent": effective_permanent,
+                "resolved_path": resolved_path,
                 "destination": "预演模式（未改动磁盘）",
                 "skipped_children": 0,
             }
@@ -1280,6 +1283,7 @@ def main() -> int:
                     "freed_bytes": freed,
                     "freed_human": fmt_size(freed),
                     "permanent": effective_permanent,
+                    "resolved_path": resolved_path,
                     "destination": "已永久清空" if effective_permanent else "已移入系统废纸篓/回收站",
                     "cleaned_children": ok_cnt,
                     "skipped_children": skip_cnt,
@@ -1323,6 +1327,7 @@ def main() -> int:
                         "freed_bytes": real_bytes,
                         "freed_human": fmt_size(real_bytes),
                         "permanent": False,
+                        "resolved_path": resolved_path,
                         "destination": dest,
                         "skipped_children": 0,
                     }
@@ -1360,6 +1365,7 @@ def main() -> int:
                         "freed_bytes": real_bytes,
                         "freed_human": fmt_size(real_bytes),
                         "permanent": True,
+                        "resolved_path": resolved_path,
                         "destination": "已永久删除",
                         "skipped_children": 0,
                     }

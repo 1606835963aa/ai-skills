@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Windows 原生零依赖（无需安装 Python）客观硬盘探针工具箱（v2.0.0）。
+    Windows 原生零依赖（无需安装 Python）客观硬盘探针工具箱（v2.0.2）。
     纯事实采集（无主观判定），供 AI 模型按需钻取、分析与决策：
     - drives: 列出所有磁盘/挂载点容量与属性
     - inspect: 钻取任意路径的真实物理占用、一级/二级大项与代表性样本文件名
@@ -8,6 +8,7 @@
     - apps: 采集已安装软件清单（注册表 + 开始菜单）与 AppData/ProgramData 数据目录客观特征
     - large-files: 按体积与闲置天数检索超大单文件
     - dups: 体积分桶 -> 64KB 头尾局部哈希 -> 完整 SHA-256 精确查重
+    - mirror-check: 双目录按 文件名+大小 多重集比对，判断是否同一套文件的两份拷贝
     100% 只读操作，默认无超时 (-TimeoutSeconds 0)。兼容 Windows PowerShell 5.1+ 与 PowerShell 7+。
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\disk_probe_win.ps1 -Command drives
@@ -19,7 +20,7 @@
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("drives", "inspect", "caches", "apps", "large-files", "dups")]
+    [ValidateSet("drives", "inspect", "caches", "apps", "large-files", "dups", "mirror-check")]
     [string]$Command,
     [string]$Paths = "",
     [string]$Drives = "ALL",
@@ -130,7 +131,7 @@ function Write-ProgressHeartbeat([string]$label) {
         $script:LastProgressAt = $now
         $script:LastProgressFiles = $script:TotalFilesScanned
         try {
-            [Console]::Error.WriteLine(("[进度] 已扫 {0:N0} 个文件 ({1}, 耗时 {2:N1}s)..." -f $script:TotalFilesScanned, $label, ($now - $StartTime).TotalSeconds))
+            [Console]::Out.WriteLine(("[进度] 已扫 {0:N0} 个文件 ({1}, 耗时 {2:N1}s)..." -f $script:TotalFilesScanned, $label, ($now - $StartTime).TotalSeconds))
         } catch {}
     }
 }
@@ -761,6 +762,9 @@ function Get-QuickPartialHash([string]$filePath, [int64]$fileSize) {
 }
 
 function Write-JsonOutput($obj) {
+    if ($obj -is [System.Collections.IDictionary] -and -not $obj.Contains("schema_version")) {
+        $obj["schema_version"] = 2
+    }
     $jsonText = $obj | ConvertTo-Json -Depth 10 -Compress
     if (-not [string]::IsNullOrWhiteSpace($OutFile)) {
         $fullOut = [System.IO.Path]::GetFullPath($OutFile)
@@ -772,6 +776,14 @@ function Write-JsonOutput($obj) {
         $byteLen = [System.Text.Encoding]::UTF8.GetByteCount($jsonText)
         $el = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
         Write-Output ("已保存: {0} ({1} B) | 命令: {2} | 耗时: {3}s | 权限受限跳过: {4}" -f $fullOut, $byteLen, $Command, $el, $script:PermissionDeniedCount)
+        try {
+            $isTrunc = ($obj -is [System.Collections.IDictionary] -and $obj["truncated"] -eq $true)
+            if (-not $isTrunc -and $obj -is [System.Collections.IDictionary]) {
+                $tList = if ($obj.Contains("targets")) { $obj["targets"] } elseif ($obj.Contains("results")) { $obj["results"] } else { $null }
+                if ($null -ne $tList) { foreach ($t in @($tList)) { if ($t -is [System.Collections.IDictionary] -and $t["truncated"] -eq $true) { $isTrunc = $true; break } } }
+            }
+            if ($isTrunc) { Write-Output "注意: 结果被截断 (truncated=true)，返回项少于实际匹配总数，完整计数见 JSON 的 entries_total_count/total_matched/total_groups。" }
+        } catch {}
         if ($PrintJson.IsPresent) { Write-Output $jsonText }
     } else {
         Write-Output $jsonText
@@ -847,12 +859,13 @@ if ($Command -eq "inspect") {
 
     function Inspect-SingleDir([string]$rootP, [int]$currDepth) {
         $entries = New-Object 'System.Collections.Generic.List[object]'
+        $skippedReparse = New-Object 'System.Collections.Generic.List[object]'
         [int64]$totalB = 0
         [int64]$totalF = 0
         $timedOutAny = $false
 
         if (-not (Test-Path -LiteralPath $rootP)) {
-            return [ordered]@{ path = $rootP; exists = $false; total_bytes = [int64]0; size_human = "0 B"; file_count = [int64]0; timed_out = $false; entries = @() }
+            return [ordered]@{ path = $rootP; exists = $false; bytes = [int64]0; total_bytes = [int64]0; size_human = "0 B"; file_count = [int64]0; timed_out = $false; items = @(); entries_total_count = 0; entries_returned_count = 0; entries_returned_bytes = [int64]0; truncated = $false; skipped_reparse_points = @() }
         }
         if (Test-Path -LiteralPath $rootP -PathType Leaf) {
             $fi = New-Object System.IO.FileInfo($rootP)
@@ -868,7 +881,13 @@ if ($Command -eq "inspect") {
                 mtime_iso   = $fi.LastWriteTime.ToString("yyyy-MM-dd")
                 idle_days   = $age
                 timed_out   = $false
-                entries     = @()
+                bytes       = $sz
+                items       = @()
+                entries_total_count = 0
+                entries_returned_count = 0
+                entries_returned_bytes = [int64]0
+                truncated   = $false
+                skipped_reparse_points = @()
             }
         }
 
@@ -902,7 +921,12 @@ if ($Command -eq "inspect") {
             foreach ($d in $di.EnumerateDirectories()) {
                 if (-not (Test-TimeLeft)) { $timedOutAny = $true; break }
                 try {
-                    if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        $tgt = ""
+                        try { if ($d.Target) { $tgt = [string]($d.Target -join ";") } } catch {}
+                        $skippedReparse.Add([ordered]@{ path = $d.FullName; target = $tgt })
+                        continue
+                    }
                     if ($isSysRoot -and ($d.Name -in @('$Recycle.Bin', 'System Volume Information'))) {
                         $skippedSysDirs.Add($d.FullName)
                         continue
@@ -935,7 +959,7 @@ if ($Command -eq "inspect") {
         } catch [System.UnauthorizedAccessException] { Record-PermissionDenied $rootP } catch {}
 
         $topEntries = New-Object 'System.Collections.Generic.List[object]'
-        foreach ($e in ($entries | Sort-Object -Property bytes -Descending | Select-Object -First $Top)) {
+        foreach ($e in ($entries | Sort-Object -Descending { [int64]$_.bytes } | Select-Object -First $Top)) {
             if ($null -eq $e) { continue }
             if ($currDepth -ge 2 -and $e.is_dir -and (Test-TimeLeft)) {
                 $subEntries = New-Object 'System.Collections.Generic.List[object]'
@@ -957,7 +981,7 @@ if ($Command -eq "inspect") {
                     }
                 } catch {}
                 $topSub = New-Object 'System.Collections.Generic.List[object]'
-                foreach ($se in ($subEntries | Sort-Object -Property bytes -Descending | Select-Object -First 8)) {
+                foreach ($se in ($subEntries | Sort-Object -Descending { [int64]$_.bytes } | Select-Object -First 8)) {
                     if ($null -ne $se) { $topSub.Add($se) }
                 }
                 $e["children"] = $topSub.ToArray()
@@ -965,16 +989,24 @@ if ($Command -eq "inspect") {
             $topEntries.Add($e)
         }
 
+        [int64]$returnedBytes = 0
+        foreach ($te in $topEntries) { $returnedBytes += [int64]$te.bytes }
         return [ordered]@{
             path                = $rootP
             exists              = $true
             is_dir              = $true
+            bytes               = $totalB
             total_bytes         = $totalB
             size_human          = (Fmt-Size $totalB)
             file_count          = $totalF
             timed_out           = $timedOutAny
             skipped_system_dirs = $skippedSysDirs.ToArray()
-            entries             = $topEntries.ToArray()
+            skipped_reparse_points = $skippedReparse.ToArray()
+            items               = $topEntries.ToArray()
+            entries_total_count = [int]$entries.Count
+            entries_returned_count = [int]$topEntries.Count
+            entries_returned_bytes = $returnedBytes
+            truncated           = ([int]$entries.Count -gt [int]$topEntries.Count)
         }
     }
 
@@ -988,7 +1020,7 @@ if ($Command -eq "inspect") {
         elapsed_seconds           = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
         permission_denied_count   = $script:PermissionDeniedCount
         permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
-        results                   = $results.ToArray()
+        targets                   = $results.ToArray()
     }
     Write-JsonOutput $out
     exit 0
@@ -1182,7 +1214,7 @@ if ($Command -eq "caches") {
     }
 
     $sortedCaches = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($c in ($cachesOut | Sort-Object -Property bytes -Descending)) {
+    foreach ($c in ($cachesOut | Sort-Object -Descending { [int64]$_.bytes })) {
         if ($null -ne $c) { $sortedCaches.Add($c) }
     }
     $out = [ordered]@{
@@ -1264,7 +1296,7 @@ if ($Command -eq "apps") {
         } catch {}
     }
     $topAppDirs = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($ad in ($rawDirs | Sort-Object -Property bytes -Descending | Select-Object -First $Top)) {
+    foreach ($ad in ($rawDirs | Sort-Object -Descending { [int64]$_.bytes } | Select-Object -First $Top)) {
         if ($null -ne $ad) { $topAppDirs.Add($ad) }
     }
     $out = [ordered]@{
@@ -1274,6 +1306,8 @@ if ($Command -eq "apps") {
         permission_denied_count   = $script:PermissionDeniedCount
         permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
         installed_apps            = $installedList.ToArray()
+        app_data_dirs_total_count = [int]$rawDirs.Count
+        truncated                 = ([int]$rawDirs.Count -gt [int]$topAppDirs.Count)
         app_data_dirs             = $topAppDirs.ToArray()
     }
     Write-JsonOutput $out
@@ -1365,7 +1399,7 @@ if ($Command -eq "large-files") {
     }
 
     $topFiles = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($f in ($allHits | Sort-Object -Property bytes -Descending | Select-Object -First $Top)) {
+    foreach ($f in ($allHits | Sort-Object -Descending { [int64]$_.bytes } | Select-Object -First $Top)) {
         if ($null -ne $f) { $topFiles.Add($f) }
     }
     $out = [ordered]@{
@@ -1376,6 +1410,8 @@ if ($Command -eq "large-files") {
         permission_denied_count   = $script:PermissionDeniedCount
         permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
         skipped_system_dirs       = $skippedSysAll.ToArray()
+        total_matched             = [int]$allHits.Count
+        truncated                 = ([int]$allHits.Count -gt [int]$topFiles.Count)
         files                     = $topFiles.ToArray()
     }
     Write-JsonOutput $out
@@ -1456,7 +1492,7 @@ if ($Command -eq "dups") {
     }
 
     $rawGroups = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($bkt in ($candBuckets | Sort-Object -Property potential -Descending)) {
+    foreach ($bkt in ($candBuckets | Sort-Object -Descending { [int64]$_.potential })) {
         if (-not (Test-TimeLeft)) { break }
         $partialMap = @{}
         foreach ($f in $bkt.files) {
@@ -1484,7 +1520,7 @@ if ($Command -eq "dups") {
                 $minT = [int64]::MaxValue; $maxT = [int64]::MinValue
                 $uDates = New-Object 'System.Collections.Generic.HashSet[string]'
                 $sortedFiles = New-Object 'System.Collections.Generic.List[object]'
-                foreach ($cf in ($fl | Sort-Object -Property ticks -Descending)) {
+                foreach ($cf in ($fl | Sort-Object -Descending { [int64]$_.ticks })) {
                     if ($cf.ticks -lt $minT) { $minT = $cf.ticks }
                     if ($cf.ticks -gt $maxT) { $maxT = $cf.ticks }
                     [void]$uDates.Add($cf.mtime_iso)
@@ -1512,7 +1548,7 @@ if ($Command -eq "dups") {
 
     $groupsOut = New-Object 'System.Collections.Generic.List[object]'
     $gIdx = 0
-    foreach ($g in ($rawGroups | Sort-Object -Property waste_bytes -Descending | Select-Object -First $Top)) {
+    foreach ($g in ($rawGroups | Sort-Object -Descending { [int64]$_.waste_bytes } | Select-Object -First $Top)) {
         if ($null -eq $g) { continue }
         $gIdx++
         $groupsOut.Add([ordered]@{
@@ -1534,7 +1570,97 @@ if ($Command -eq "dups") {
         permission_denied_count   = $script:PermissionDeniedCount
         permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
         skipped_system_dirs       = $skippedSysDups.ToArray()
+        total_groups              = [int]$rawGroups.Count
+        truncated                 = ([int]$rawGroups.Count -gt [int]$groupsOut.Count)
         groups                    = $groupsOut.ToArray()
+    }
+    Write-JsonOutput $out
+    exit 0
+}
+
+# ==============================================================================
+# 子命令 7: mirror-check（双目录清单比对：按 文件名+大小 多重集 判断是否同一套文件）
+# ==============================================================================
+if ($Command -eq "mirror-check") {
+    $targetPaths = Parse-PathList $Paths
+    if ($targetPaths.Count -ne 2) {
+        Write-Error "mirror-check 需要恰好 2 个路径（-Paths '目录A,目录B'）。"
+        exit 1
+    }
+    $manifests = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($rootP in $targetPaths) {
+        $pairCounts = @{}
+        [int64]$mTotal = 0
+        [int64]$mCount = 0
+        if (Test-Path -LiteralPath $rootP) {
+            $stack = New-Object 'System.Collections.Generic.Stack[string]'
+            $stack.Push($rootP)
+            while ($stack.Count -gt 0 -and (Test-TimeLeft)) {
+                $curr = $stack.Pop()
+                try {
+                    $di = New-Object System.IO.DirectoryInfo($curr)
+                    if (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    foreach ($f in $di.EnumerateFiles()) {
+                        try {
+                            if (Test-IsCloudPlaceholder $f) { continue }
+                            $sz = [int64]$f.Length
+                            $key = $f.Name + "`n" + $sz
+                            if ($pairCounts.ContainsKey($key)) { $pairCounts[$key] = [int]$pairCounts[$key] + 1 } else { $pairCounts[$key] = 1 }
+                            $mTotal += $sz; $mCount++
+                            $script:TotalFilesScanned++
+                        } catch {}
+                    }
+                    foreach ($d in $di.EnumerateDirectories()) {
+                        if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                        $stack.Push($d.FullName)
+                    }
+                } catch [System.UnauthorizedAccessException] { Record-PermissionDenied $curr } catch {}
+            }
+            Write-ProgressHeartbeat $rootP
+        }
+        $manifests.Add([ordered]@{ path = $rootP; total_bytes = $mTotal; size_human = (Fmt-Size $mTotal); file_count = $mCount; pairs = $pairCounts })
+    }
+    $pA = $manifests[0].pairs; $pB = $manifests[1].pairs
+    [int64]$commonPairs = 0; [int64]$onlyAFiles = 0; [int64]$onlyABytes = 0; [int64]$onlyBFiles = 0; [int64]$onlyBBytes = 0
+    $exA = New-Object 'System.Collections.Generic.List[object]'
+    $exB = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($k in $pA.Keys) {
+        $sz = [int64](($k -split "`n")[1])
+        $cb = if ($pB.ContainsKey($k)) { [int]$pB[$k] } else { 0 }
+        $ca = [int]$pA[$k]
+        $commonPairs += [math]::Min($ca, $cb)
+        if ($ca -gt $cb) {
+            $onlyAFiles += ($ca - $cb); $onlyABytes += [int64](($ca - $cb) * $sz)
+            if ($exA.Count -lt 20) { $exA.Add([ordered]@{ name = (($k -split "`n")[0]); size_bytes = $sz }) }
+        }
+    }
+    foreach ($k in $pB.Keys) {
+        $sz = [int64](($k -split "`n")[1])
+        $ca = if ($pA.ContainsKey($k)) { [int]$pA[$k] } else { 0 }
+        $cb = [int]$pB[$k]
+        if ($cb -gt $ca) {
+            $onlyBFiles += ($cb - $ca); $onlyBBytes += [int64](($cb - $ca) * $sz)
+            if ($exB.Count -lt 20) { $exB.Add([ordered]@{ name = (($k -split "`n")[0]); size_bytes = $sz }) }
+        }
+    }
+    $sourcesOut = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($m in $manifests) {
+        $sourcesOut.Add([ordered]@{ path = $m.path; total_bytes = $m.total_bytes; size_human = $m.size_human; file_count = $m.file_count })
+    }
+    $out = [ordered]@{
+        os                        = "Windows"
+        unit_base                 = $UnitBase
+        elapsed_seconds           = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 2)
+        permission_denied_count   = $script:PermissionDeniedCount
+        permission_denied_samples = $script:PermissionDeniedSamples.ToArray()
+        timed_out                 = (-not (Test-TimeLeft))
+        sources                   = $sourcesOut.ToArray()
+        common_pair_files         = $commonPairs
+        same_file_set             = (($onlyAFiles -eq 0) -and ($onlyBFiles -eq 0))
+        only_in_first             = [ordered]@{ files = $onlyAFiles; bytes = $onlyABytes }
+        only_in_second            = [ordered]@{ files = $onlyBFiles; bytes = $onlyBBytes }
+        examples_only_in_first    = $exA.ToArray()
+        examples_only_in_second   = $exB.ToArray()
     }
     Write-JsonOutput $out
     exit 0

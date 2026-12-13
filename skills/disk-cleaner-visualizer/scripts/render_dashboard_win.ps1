@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Windows 原生零依赖（无需安装 Python）模型驱动仪表盘渲染脚本（v2.0.0）。
+    Windows 原生零依赖（无需安装 Python）模型驱动仪表盘渲染脚本（v2.0.2）。
     接收 AI 模型分析后生成的精简 model_report.json，自动补全磁盘信息、唯一路径哈希 ID、
     去重叠净计汇总 (deduped_caution_bytes)、分类占比、Treemap 与总表结构，
     并注入 assets\dashboard_template.html 输出 100% 离线单文件交互报告。
@@ -181,6 +181,21 @@ if ($null -ne $rawDisks) {
             scan_status         = $st
             scanned_items_count = [int](Get-Prop $d "scanned_items_count" 0)
         })
+    }
+}
+# report.json 顶层 excluded_drives（如 ["D:\\"] 或 ["D"]）：明确未扫描的盘标 excluded，避免误读为已审计
+$exclRaw = Get-Prop $src "excluded_drives" $null
+if ($null -ne $exclRaw) {
+    $exclKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($x in @($exclRaw)) {
+        $t = ([string]$x).Trim().ToUpper().Replace("/", "\")
+        $k = if ($t.Length -ge 2 -and $t[1] -eq ':') { $t.Substring(0, 2) } else { $t.TrimEnd('\') }
+        [void]$exclKeys.Add($k)
+    }
+    foreach ($d in $Disks) {
+        $m = ([string]$d.mount).Trim().ToUpper().Replace("/", "\")
+        $mk = if ($m.Length -ge 2 -and $m[1] -eq ':') { $m.Substring(0, 2) } else { $m.TrimEnd('\') }
+        if ($exclKeys.Contains($mk)) { $d.scanned = $false; $d.scan_status = "excluded" }
     }
 }
 if ($Disks.Count -eq 0) { $Disks = Get-LiveDrives }
@@ -427,7 +442,7 @@ foreach ($op in @($rawPlan)) {
 
 # 6. 汇总统计、去重叠净计 (deduped_caution_bytes)、分类、Treemap、Top 6
 $SortedBase = New-Object 'System.Collections.Generic.List[object]'
-foreach ($bItem in ($BaseItems | Sort-Object -Property bytes -Descending)) {
+foreach ($bItem in ($BaseItems | Sort-Object -Descending { [int64]$_.bytes })) {
     if ($null -ne $bItem) { $SortedBase.Add($bItem) }
 }
 
@@ -460,7 +475,7 @@ foreach ($r in $MasterTable) {
 }
 $keptPrefixes = New-Object 'System.Collections.Generic.List[string]'
 [int64]$DedupedCautionBytes = 0
-foreach ($ci in ($cautionNormList | Sort-Object -Property len)) {
+foreach ($ci in ($cautionNormList | Sort-Object { [int]$_.len })) {
     $cov = $false
     foreach ($kp in $keptPrefixes) {
         if ($ci.norm.Equals($kp, [System.StringComparison]::OrdinalIgnoreCase) -or $ci.norm.StartsWith(($kp + "\"), [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -474,7 +489,7 @@ foreach ($ci in ($cautionNormList | Sort-Object -Property len)) {
 }
 
 $CategoriesList = New-Object 'System.Collections.Generic.List[object]'
-foreach ($kv in ($CatTotals.GetEnumerator() | Sort-Object -Property Value -Descending)) {
+foreach ($kv in ($CatTotals.GetEnumerator() | Sort-Object -Descending { [int64]$_.Value })) {
     $m = $CategoriesMeta[$kv.Key]
     if ($null -eq $m) { $m = $CategoriesMeta["other"] }
     $CategoriesList.Add([ordered]@{ id = $kv.Key; name = $m.name; icon = $m.icon; color = $m.color; bytes = [int64]$kv.Value })

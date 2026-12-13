@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-跨平台（macOS / Windows / Linux）模型优先只读硬盘探针工具箱 v2.0
+跨平台（macOS / Windows / Linux）模型优先只读硬盘探针工具箱 v2.0.2
 零第三方依赖（仅 Python 3.9+ 标准库），100% 只读客观采集，不做主观清理结论。
-支持子命令: drives | inspect | caches | apps | large-files | dups
+支持子命令: drives | inspect | caches | apps | large-files | dups | mirror-check
+输出统一带 schema_version=2；inspect 的 targets/items/bytes/total_bytes 与 PowerShell 版同名同义。
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -608,7 +610,7 @@ def cmd_inspect(
     def _inspect_one_dir(root_path: str, cur_depth: int, max_items: int) -> Dict[str, Any]:
         expanded = os.path.abspath(os.path.expanduser(root_path))
         if not os.path.exists(expanded):
-            return {"path": expanded, "exists": False, "is_dir": False, "bytes": 0, "size_human": "0 B", "items": []}
+            return {"path": expanded, "exists": False, "is_dir": False, "bytes": 0, "total_bytes": 0, "size_human": "0 B", "items": [], "skipped_reparse_points": [], "entries_total_count": 0, "entries_returned_count": 0, "entries_returned_bytes": 0, "truncated": False}
 
         skip_exact, root_skips = _root_probe_skips(expanded, base_skip_exact)
         for sm in root_skips:
@@ -629,7 +631,13 @@ def cmd_inspect(
                 "mtime_iso": m_iso,
                 "idle_days": idle,
                 "timed_out": False,
+                "total_bytes": phys_sz,
                 "items": [],
+                "skipped_reparse_points": [],
+                "entries_total_count": 0,
+                "entries_returned_count": 0,
+                "entries_returned_bytes": 0,
+                "truncated": False,
             }
 
         try:
@@ -650,12 +658,14 @@ def cmd_inspect(
 
         children_out: List[Dict[str, Any]] = []
         dir_entries: List[Tuple[str, str]] = []
+        skipped_reparse: List[Dict[str, Any]] = []
 
         for entry in entries:
             if not clock.time_left():
                 break
             try:
                 if _is_reparse_or_symlink(entry):
+                    skipped_reparse.append({"path": entry.path, "target": os.path.realpath(entry.path)})
                     continue
                 low = entry.name.lower()
                 if low in SKIP_DIR_NAMES_LOWER:
@@ -735,12 +745,18 @@ def cmd_inspect(
             "exists": True,
             "is_dir": True,
             "bytes": total_bytes,
+            "total_bytes": total_bytes,
             "size_human": fmt_size(total_bytes),
             "file_count": total_files,
             "mtime_iso": root_iso,
             "idle_days": root_idle,
             "timed_out": clock.timed_out,
             "items": top_children,
+            "skipped_reparse_points": skipped_reparse,
+            "entries_total_count": len(children_out),
+            "entries_returned_count": len(top_children),
+            "entries_returned_bytes": sum(c["bytes"] for c in top_children),
+            "truncated": len(children_out) > len(top_children),
         }
         if root_skips:
             res_obj["skipped_mounts"] = root_skips
@@ -1323,6 +1339,8 @@ def cmd_apps(top_n: int = 80, min_mb: float = 10.0, timeout_seconds: float = 0.0
         "permission_denied_samples": clock.permission_denied_samples,
         "installed_count": len(installed),
         "installed_apps": installed,
+        "app_data_dirs_total_count": len(dirs_out),
+        "truncated": len(dirs_out) > max(0, top_n),
         "app_data_dirs": dirs_out[:top_n],
     }
 
@@ -1427,6 +1445,7 @@ def cmd_large_files(
         "permission_denied_count": clock.permission_denied_count,
         "permission_denied_samples": clock.permission_denied_samples,
         "total_matched": len(found),
+        "truncated": len(found) > max(0, top_n),
         "files": found[:top_n],
     }
     if all_skipped_mounts:
@@ -1619,6 +1638,7 @@ def cmd_dups(
         "permission_denied_count": clock.permission_denied_count,
         "permission_denied_samples": clock.permission_denied_samples,
         "total_groups": len(groups),
+        "truncated": len(groups) > len(top_groups),
         "groups": top_groups,
     }
     if all_skipped_mounts:
@@ -1626,7 +1646,63 @@ def cmd_dups(
     return res_dup
 
 
+def cmd_mirror_check(paths: List[str], timeout_seconds: float = 0.0) -> Dict[str, Any]:
+    """双目录清单比对：按 (文件名, 大小) 多重集判断两处是否同一套文件的拷贝（跨盘镜像核实）。"""
+    if len(paths) != 2:
+        raise ValueError("mirror-check 需要恰好 2 个路径")
+    start_ts = time.monotonic()
+    deadline = start_ts + timeout_seconds if timeout_seconds and timeout_seconds > 0 else None
+    timed_out = False
+    manifests = []
+    counters: List[Counter] = []
+    for root in paths:
+        exp = os.path.abspath(os.path.expanduser(root))
+        pairs: Counter = Counter()
+        total = 0
+        count = 0
+        if os.path.isdir(exp):
+            for dirpath, dirnames, filenames in os.walk(exp):
+                if deadline is not None and time.monotonic() > deadline:
+                    timed_out = True
+                    break
+                # 不跟随符号链接/目录联接，避免重复计数
+                dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+                for fn in filenames:
+                    fp = os.path.join(dirpath, fn)
+                    try:
+                        if os.path.islink(fp):
+                            continue
+                        sz = os.path.getsize(fp)
+                    except OSError:
+                        continue
+                    pairs[(fn, sz)] += 1
+                    total += sz
+                    count += 1
+        manifests.append({"path": exp, "total_bytes": total, "size_human": fmt_size(total), "file_count": count})
+        counters.append(pairs)
+    ca, cb = counters
+    common = sum((ca & cb).values())
+    only_a = ca - cb
+    only_b = cb - ca
+    return {
+        "os": "macOS" if IS_MACOS else ("Windows" if IS_WINDOWS else platform.system()),
+        "unit_base": UNIT_BASE,
+        "elapsed_seconds": round(time.monotonic() - start_ts, 2),
+        "timed_out": timed_out,
+        "permission_denied_count": 0,
+        "permission_denied_samples": [],
+        "sources": manifests,
+        "common_pair_files": common,
+        "same_file_set": (not only_a and not only_b and not timed_out),
+        "only_in_first": {"files": sum(only_a.values()), "bytes": sum(n * s for (nm, s), n in only_a.items())},
+        "only_in_second": {"files": sum(only_b.values()), "bytes": sum(n * s for (nm, s), n in only_b.items())},
+        "examples_only_in_first": [{"name": nm, "size_bytes": s} for (nm, s) in list(only_a.elements())[:20]],
+        "examples_only_in_second": [{"name": nm, "size_bytes": s} for (nm, s) in list(only_b.elements())[:20]],
+    }
+
+
 def _emit_json(cmd_name: str, payload: Dict[str, Any], out_file: str, print_full: bool = False) -> None:
+    payload.setdefault("schema_version", 2)
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     if out_file:
         op = Path(out_file).expanduser().resolve()
@@ -1649,6 +1725,11 @@ def _emit_json(cmd_name: str, payload: Dict[str, Any], out_file: str, print_full
                 parts.append(f"重复组 {payload.get('total_groups', len(payload['groups']))} 组")
             if payload.get("elapsed_seconds") is not None:
                 parts.append(f"耗时 {payload['elapsed_seconds']}s")
+            if payload.get("same_file_set") is not None and "common_pair_files" in payload:
+                parts.append(f"共同文件对 {payload['common_pair_files']} 个 · 同一套文件={payload['same_file_set']}")
+            _trunc = payload.get("truncated") is True or any(isinstance(t, dict) and t.get("truncated") for t in payload.get("targets", []))
+            if _trunc:
+                parts.append("注意: 结果被截断 (truncated=true)，完整计数见 JSON")
             if payload.get("permission_denied_count", 0) > 0:
                 parts.append(f"权限受限 {payload['permission_denied_count']} 处")
             if payload.get("skipped_mounts"):
@@ -1659,7 +1740,7 @@ def _emit_json(cmd_name: str, payload: Dict[str, Any], out_file: str, print_full
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="模型优先只读硬盘探针工具箱 v2.0（零依赖）")
+    parser = argparse.ArgumentParser(description="模型优先只读硬盘探针工具箱 v2.0.2（零依赖）")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_drv = sub.add_parser("drives", help="秒查本机全部磁盘/挂载卷与容量")
@@ -1699,6 +1780,12 @@ def main() -> int:
     p_lg.add_argument("--out", default="", help="将完整 JSON 写入文件（默认静默，仅输出摘要）")
     p_lg.add_argument("--print", dest="print_full", action="store_true", help="配合 --out 使用时同时输出完整 JSON")
 
+    p_mir = sub.add_parser("mirror-check", help="双目录清单比对（文件名+大小多重集），判断是否同一套文件的两份拷贝")
+    p_mir.add_argument("paths", nargs="+", help="恰好 2 个要比对的目录路径")
+    p_mir.add_argument("--timeout", type=float, default=0.0, help="可选超时秒数（默认 0=不限时）")
+    p_mir.add_argument("--out", default="", help="将完整 JSON 写入文件（默认静默，仅输出摘要）")
+    p_mir.add_argument("--print", dest="print_full", action="store_true", help="配合 --out 使用时同时输出完整 JSON")
+
     p_dup = sub.add_parser("dups", help="SHA-256 三阶段精确查重（纯客观输出，不做自动删除判断）")
     p_dup.add_argument("paths", nargs="+", help="要查重的目录路径")
     p_dup.add_argument("--min-mb", type=float, default=20.0, help="最小文件体积 MB（默认 20）")
@@ -1719,6 +1806,10 @@ def main() -> int:
         _emit_json("apps", cmd_apps(args.top, args.min_mb, args.timeout), args.out, args.print_full)
     elif args.cmd == "large-files":
         _emit_json("large-files", cmd_large_files(args.paths, args.min_mb, args.min_days, args.top, args.timeout), args.out, args.print_full)
+    elif args.cmd == "mirror-check":
+        if len(args.paths) != 2:
+            parser.error("mirror-check 需要恰好 2 个路径")
+        _emit_json("mirror-check", cmd_mirror_check(args.paths, args.timeout), args.out, args.print_full)
     elif args.cmd == "dups":
         _emit_json("dups", cmd_dups(args.paths, args.min_mb, args.top, args.timeout), args.out, args.print_full)
     return 0

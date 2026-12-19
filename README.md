@@ -1,10 +1,11 @@
 # AI Skills
 
-一组给 AI 助手使用的本地技能。每个技能都放在独立目录里，包含 `SKILL.md`（给助手的操作说明）、脚本和所需资源。可以只安装需要的那一个。
+一组给 AI 助手使用的本地技能。每个技能都放在独立目录里，包含 `SKILL.md`（给助手的操作说明）和各自需要的资源。可以只安装需要的那一个。
 
 | 技能 | 适合解决的问题 | 获取 |
 | --- | --- | --- |
 | [电脑硬盘体检清理](skills/disk-cleaner-visualizer/) | 磁盘快满了，想知道空间花在哪、哪些文件重复、哪些目录值得清理 | [下载 v2.0.2 ZIP](https://github.com/1606835963aa/ai-skills/releases/download/v2.0.2/disk-cleaner-visualizer.zip) · [版本说明](https://github.com/1606835963aa/ai-skills/releases/tag/v2.0.2) |
+| [可灵 4.5 分镜与提示词](skills/kling-4-5-video-prompts/) | 从构思或参考图写视频分镜，优化打斗动作、运镜与收尾节奏 | [技能目录](skills/kling-4-5-video-prompts/) · [分镜范例](skills/kling-4-5-video-prompts/references/) |
 
 ## 电脑硬盘体检清理
 
@@ -54,3 +55,40 @@
 ```sh
 python3 skills/disk-cleaner-visualizer/scripts/selftest.py
 ```
+
+## 可灵 4.5 分镜与提示词
+
+给助手一段构思、一张首帧图或一份旧稿，它会按目标时长写出可复制到可灵的提示词。适合设计角色动作、安排镜头衔接，也可以只改一段不满意的动作。写稿只需支持 `SKILL.md` 的 AI 助手，无需登录可灵或消耗灵感值。
+
+### 安装
+
+把下面这段话发给能访问 GitHub 并安装技能的助手。
+
+```text
+请从 https://github.com/1606835963aa/ai-skills 安装可灵 4.5 分镜与提示词技能。
+目录是 skills/kling-4-5-video-prompts。请保留 agents 和 references 子目录，安装后确认能读取 SKILL.md 和三份分镜范例。
+```
+
+手动安装时，下载或克隆仓库，将 [kling-4-5-video-prompts](skills/kling-4-5-video-prompts/) 整个文件夹放进助手的技能目录。Codex 用户可放到 `~/.codex/skills/` 下。
+
+### 第一次使用
+
+**从参考图写分镜**　附上图片后，可以这样说。
+
+> 用 $kling-4-5-video-prompts 写一段 30 秒的高空追逐。参考图是角色和场景拼贴板，首秒留板，之后硬切进正片。让两人从楼外打进办公室，再从另一侧破窗而出。只给我提示词。
+
+这份示例按 31 秒原片规划，剪掉开头的参考板后得到 30 秒正片。如果图片本身就是开场画面，直接从图中的动作接着写即可。
+
+**局部改稿**　附上已有提示词，说明要保留的内容。
+
+> 保留前 22 秒，只改最后 8 秒。让剑士借墙回身斜劈，拍清剑刃划过目标的弧线。爆炸后留两秒，让碎玻璃落地，声音逐渐消退。总长仍为 30 秒。
+
+### 完整分镜范例
+
+| 范例 | 可以重点看什么 |
+| --- | --- |
+| [15 秒 · 高空连击](skills/kling-4-5-video-prompts/references/15s.txt) | 把破窗、腾空、失剑和夺回武器连成一组动作 |
+| [30 秒 · 贯楼爆发](skills/kling-4-5-video-prompts/references/30s.txt) | 同一招在楼外和室内产生不同结果，让场景改变打法 |
+| [36 秒 · 回身斜斩](skills/kling-4-5-video-prompts/references/36s.txt) | 交代双方如何发力、剑刃如何落下，以及爆炸后的余波 |
+
+[提示词写作规范](skills/kling-4-5-video-prompts/SKILL.md) · [动作设计与样片对照](skills/kling-4-5-video-prompts/references/action.md)
